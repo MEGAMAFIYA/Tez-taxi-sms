@@ -260,7 +260,7 @@ GITHUB_DATA_DIR = os.getenv("GITHUB_DATA_DIR", "bot_data").strip().strip("/")
 # (Ko'p hostinglar, jumladan Render'ning o'z Postgres qo'shimchasi ham, shu
 # DATABASE_URL nomini avtomatik beradi — shuning uchun ikkala nom ham
 # qo'llab-quvvatlanadi.)
-NEON_DATABASE_URL = os.getenv("DATABASE_URL", "") or os.getenv("NEON_DATABASE_URL", "")
+NEON_DATABASE_URL = os.getenv("NEON_DATABASE_URL", "").strip() or os.getenv("DATABASE_URL", "").strip()
 USE_NEON = bool(NEON_DATABASE_URL)
 _neon_table_ready = False
 
@@ -286,7 +286,6 @@ def _neon_connect():
             NEON_DATABASE_URL,
             connect_timeout=8,
             keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3,
-            options="-c statement_timeout=15000",
         )
         conn.autocommit = True   # ochiq (idle-in-transaction) tranzaksiya qolmasin
         return conn
