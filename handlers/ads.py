@@ -50,7 +50,7 @@ MAX_SEC = 5                  # soniya (1..5) — "tez" rejim
 MAX_TEXT_LEN = 4096          # Telegram bitta xabar chegarasi
 MAX_FAILURES = 5             # ketma-ket shuncha xatodan keyin reklama to'xtatiladi
 RESTART_FIRST_DELAY_SEC = 60  # qayta ishga tushgandan keyin birinchi yuborishgacha (maks.)
-BUTTON_LABEL = "🤖 Talaba AI"
+BUTTON_LABEL = "🚕 TEZ TAXI"
 
 ACTIONS = {"ads", "adsadd", "adsview", "adsdel", "adsdelyes", "adsmin", "adssec", "adsok",
            "adsedit", "adseditf", "adseditmin", "adseditsec", "adspause", "adsplay"}

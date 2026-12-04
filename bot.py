@@ -287,7 +287,13 @@ async def _subscriber_ads_entry(update, context):
     except Exception as exc:
         logger.warning("SUBSCRIBER_SESSION_CHECK_FAILED user_id=%s account=%s error=%s: %s",
                        user.id, subscriber["number"], type(exc).__name__, exc)
-        await update.message.reply_text("⛔ Sizga biriktirilgan Telegram akkaunt ulanmagan yoki ID mos emas. Admin bilan bog'laning.")
+        await update.message.reply_text(
+            "⛔ Sizga biriktirilgan Telegram akkaunt ulanmagan yoki ID mos emas. "
+            "Yordam olish uchun admin bilan bog'laning.",
+            reply_markup=telegram.InlineKeyboardMarkup([[
+                telegram.InlineKeyboardButton("👨‍💻 Adminga bog'lanish", url="https://t.me/UZARMYDavron")
+            ]]),
+        )
         return ConversationHandler.END
     msg = await update.message.reply_text(
         ads_ui.menu_text(user.id), reply_markup=ads_ui.menu_keyboard(user.id), parse_mode="HTML"
