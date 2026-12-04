@@ -18,6 +18,7 @@ import asyncio
 import html
 import io
 import logging
+import re
 import time
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
