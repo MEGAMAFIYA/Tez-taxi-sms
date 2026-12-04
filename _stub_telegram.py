@@ -48,7 +48,26 @@ def install_stubs():
             def post(self, *a, **kw):
                 raise RuntimeError("stub httpx.Client: network yo'q (offline sandbox)")
 
+        class _Timeout:
+            def __init__(self, *a, **kw):
+                pass
+
+        class _AsyncClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def request(self, *a, **kw):
+                raise RuntimeError("stub httpx.AsyncClient: network yo'q (offline sandbox)")
+
         httpx_mod.Client = _Client
+        httpx_mod.AsyncClient = _AsyncClient
+        httpx_mod.Timeout = _Timeout
         httpx_mod.HTTPStatusError = _HTTPStatusError
         sys.modules["httpx"] = httpx_mod
 

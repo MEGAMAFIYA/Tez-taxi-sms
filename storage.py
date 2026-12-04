@@ -250,3 +250,85 @@ def finish_render_pending_deploy(deploy_id: str) -> None:
         _data["render_pending_deploys"] = [x for x in _data.get("render_pending_deploys", [])
             if str(x.get("deploy_id")) != str(deploy_id)]
         _save()
+
+
+# ============================================================
+# 👤 OBUNA MUDDATI — 30 kunlik faoliyat, pauza va bekor qilish
+# ============================================================
+SUBSCRIPTION_SECONDS = 30 * 24 * 60 * 60
+
+
+def get_subscription(user_id: int) -> dict:
+    """Obuna holatini qaytaradi; muddati o'tgan obunani avtomatik inactive qiladi."""
+    uid = str(int(user_id))
+    with _lock:
+        rec = dict(_data.setdefault("subscriptions", {}).get(uid) or {})
+        if rec.get("status") == "active" and float(rec.get("expires_at") or 0) <= time.time():
+            rec.update(status="inactive", expires_at=0, remaining_seconds=0)
+            _data["subscriptions"][uid] = rec
+            _save()
+        return rec
+
+
+def list_subscriptions() -> dict:
+    with _lock:
+        ids = list(_data.setdefault("subscriptions", {}).keys())
+    return {uid: get_subscription(int(uid)) for uid in ids}
+
+
+def activate_subscription(user_id: int) -> dict:
+    """To'liq yangidan 30 kun: eski qolgan muddat nolga tushadi."""
+    rec = {"status": "active", "started_at": time.time(),
+           "expires_at": time.time() + SUBSCRIPTION_SECONDS,
+           "remaining_seconds": SUBSCRIPTION_SECONDS, "updated_at": time.time()}
+    with _lock:
+        _data.setdefault("subscriptions", {})[str(int(user_id))] = rec
+        _save()
+    return dict(rec)
+
+
+def deactivate_subscription(user_id: int) -> dict:
+    """To'liq faolsizlantirish: qolgan muddat 0 bo'ladi."""
+    rec = {"status": "inactive", "started_at": 0, "expires_at": 0,
+           "remaining_seconds": 0, "updated_at": time.time()}
+    with _lock:
+        _data.setdefault("subscriptions", {})[str(int(user_id))] = rec
+        _save()
+    return dict(rec)
+
+
+def pause_subscription(user_id: int) -> dict:
+    """Pauza: qolgan soniyalarni saqlaydi, muddat yurmaydi."""
+    rec = get_subscription(user_id)
+    if rec.get("status") != "active":
+        return rec
+    remaining = max(0, int(float(rec.get("expires_at") or 0) - time.time()))
+    rec.update(status="paused", expires_at=0, remaining_seconds=remaining, updated_at=time.time())
+    with _lock:
+        _data.setdefault("subscriptions", {})[str(int(user_id))] = rec
+        _save()
+    return dict(rec)
+
+
+def resume_subscription(user_id: int) -> dict:
+    """Pauzadagi obunani saqlangan muddatdan davom ettiradi."""
+    rec = get_subscription(user_id)
+    if rec.get("status") != "paused" or int(rec.get("remaining_seconds") or 0) <= 0:
+        return rec
+    remaining = int(rec["remaining_seconds"])
+    rec.update(status="active", expires_at=time.time() + remaining, updated_at=time.time())
+    with _lock:
+        _data.setdefault("subscriptions", {})[str(int(user_id))] = rec
+        _save()
+    return dict(rec)
+
+
+def subscription_days_left(user_id: int) -> int:
+    rec = get_subscription(user_id)
+    if rec.get("status") == "active":
+        seconds = max(0, float(rec.get("expires_at") or 0) - time.time())
+    elif rec.get("status") == "paused":
+        seconds = max(0, int(rec.get("remaining_seconds") or 0))
+    else:
+        seconds = 0
+    return int((seconds + 86399) // 86400)

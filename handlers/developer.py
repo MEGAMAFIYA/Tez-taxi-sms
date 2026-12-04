@@ -219,6 +219,7 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("📢 Reklama", callback_data="dev:ads"),
          InlineKeyboardButton("👥 Guruh", callback_data="dev:grp")],
         [InlineKeyboardButton("☁️ RENDER", callback_data="dev:render")],
+        [InlineKeyboardButton("👤 OBUNA boshqaruvi", callback_data="dev:obuna")],
         [InlineKeyboardButton("❌ Yopish", callback_data="dev:close")],
     ])
 
@@ -598,6 +599,158 @@ def _render_api_key_for_service(context, service_id: str) -> str:
 
 
 
+
+# ============================================================
+# OBUNA boshqaruvi
+# ============================================================
+def _obuna_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Obuna qo'shish", callback_data="dev:obadd")],
+        [InlineKeyboardButton("🔐 Obunaga ruxsat / obunachilar", callback_data="dev:oblist")],
+        [InlineKeyboardButton("📊 Obunalar hisobi", callback_data="dev:obreport")],
+        [InlineKeyboardButton("⬅️ Orqaga", callback_data="dev:menu")],
+    ])
+
+
+def _obuna_status(uid):
+    rec = storage.get_subscription(uid)
+    status = rec.get("status", "inactive")
+    return status, storage.subscription_days_left(uid)
+
+
+def _obuna_list():
+    accounts = sorted(config.SUBSCRIBER_ACCOUNTS.items(), key=lambda x: x[1].get("number", 0))
+    lines = ["👤 <b>OBUNA(n) ro'yxati</b>\n"]
+    rows = []
+    for uid, acc in accounts:
+        status, days = _obuna_status(uid)
+        icon = "🟢" if status == "active" else ("⏸" if status == "paused" else "🔴")
+        state = {"active": "Faol", "paused": "To'xtatilgan"}.get(status, "Faol emas")
+        lines.append(f"{icon} <b>OBUNA{acc['number']}</b> · <code>{uid}</code> · {state} · {days} kun")
+        rows.append([InlineKeyboardButton(f"{icon} OBUNA{acc['number']} · {uid}", callback_data=f"dev:obuser:{uid}")])
+    if not accounts:
+        lines.append("Render ENV'da to'liq sozlangan OBUNA(n) topilmadi.")
+    rows += [[InlineKeyboardButton("➕ Obuna qo'shish", callback_data="dev:obadd")],
+             [InlineKeyboardButton("🔄 Yangilash", callback_data="dev:oblist")],
+             [InlineKeyboardButton("⬅️ Orqaga", callback_data="dev:obuna")]]
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def _obuna_detail(uid):
+    acc = config.SUBSCRIBER_ACCOUNTS.get(int(uid), {})
+    status, days = _obuna_status(uid)
+    state = {"active": "🟢 FAOL", "paused": "⏸ TO'XTATILGAN"}.get(status, "🔴 FAOL EMAS")
+    text = (f"👤 <b>OBUNA{acc.get('number', '?')}</b>\n🆔 ID: <code>{uid}</code>\n"
+            f"📶 Holat: <b>{state}</b>\n⏳ Qolgan muddat: <b>{days} kun</b>")
+    if status == "active":
+        rows = [[InlineKeyboardButton("🔴 Faolsizlantirish (0 kun)", callback_data=f"dev:obdeact:{uid}")],
+                [InlineKeyboardButton("⏸ Obunani to'xtatish", callback_data=f"dev:obpause:{uid}")]]
+    elif status == "paused":
+        rows = [[InlineKeyboardButton("▶️ Davom ettirish", callback_data=f"dev:obresume:{uid}")],
+                [InlineKeyboardButton("🔴 Faolsizlantirish (0 kun)", callback_data=f"dev:obdeact:{uid}")]]
+    else:
+        rows = [[InlineKeyboardButton("🟢 Obunani faollashtirish (30 kun)", callback_data=f"dev:obact:{uid}")]]
+    rows.append([InlineKeyboardButton("⬅️ Obunachilar", callback_data="dev:oblist")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def _obuna_add_start(query, context):
+    services, mapping = [], {}
+    for account in config.RENDER_ACCOUNTS:
+        try:
+            for svc in await render_api.list_services(account["key"], owner_id=account.get("owner_id", "")):
+                sid = str(svc.get("id") or "")
+                if sid:
+                    services.append(svc)
+                    mapping[sid] = account["id"]
+        except Exception as exc:
+            logger.warning("OBUNA_RENDER_SERVICE_LIST_FAILED: %s", render_api.human_error(exc))
+    context.user_data["obuna_service_accounts"] = mapping
+    if not services:
+        await _safe_edit_query(query, "❌ Render servisi topilmadi yoki RENDER_API_KEY ishlamayapti.",
+                               reply_markup=_back_keyboard("dev:obuna"))
+        return DEV_MENU
+    rows = [[InlineKeyboardButton(_render_service_name(x)[:60], callback_data=f"dev:obsvc:{x['id']}")]
+            for x in services[:30]]
+    rows.append([InlineKeyboardButton("⬅️ Orqaga", callback_data="dev:obuna")])
+    await _safe_edit_query(query, "☁️ ENV qo'shiladigan Render servisni tanlang:",
+                           reply_markup=InlineKeyboardMarkup(rows))
+    return DEV_MENU
+
+
+async def _obuna_text_input(action, update, context, raw):
+    stage = action.get("stage")
+    vals = action.setdefault("values", {})
+    if stage == "user_id":
+        if not raw.isdigit() or int(raw) <= 0 or int(raw) in config.ADMIN_IDS:
+            await update.message.reply_text("❌ To'g'ri Telegram ID kiriting.")
+            return DEV_WAIT_TEXT
+        vals["user_id"] = str(int(raw))
+        action["stage"] = "api_id"
+        prompt = "2/4 — TELEGRAM_API_ID raqamini yuboring."
+    elif stage == "api_id":
+        if not raw.isdigit():
+            await update.message.reply_text("❌ API ID faqat raqam bo'lishi kerak.")
+            return DEV_WAIT_TEXT
+        vals["api_id"] = raw
+        action["stage"] = "api_hash"
+        prompt = "3/4 — TELEGRAM_API_HASH qiymatini yuboring."
+    elif stage == "api_hash":
+        if len(raw) < 20:
+            await update.message.reply_text("❌ API HASH noto'g'ri yoki juda qisqa.")
+            return DEV_WAIT_TEXT
+        vals["api_hash"] = raw
+        action["stage"] = "session"
+        prompt = "4/4 — TELEGRAM_SESSION (StringSession) qiymatini yuboring."
+    elif stage == "session":
+        if len(raw) < 30:
+            await update.message.reply_text("❌ SESSION noto'g'ri yoki juda qisqa.")
+            return DEV_WAIT_TEXT
+        vals["session"] = raw
+        account = config.get_render_account(action["account_id"])
+        service_id = action["service_id"]
+        added_keys = []
+        try:
+            envs = await render_api.list_env_vars_all(account["key"], service_id)
+            nums = []
+            for item in envs:
+                key = str(item.get("key") or item.get("name") or "")
+                m = re.fullmatch(r"OBUNA(\d+)", key)
+                if m:
+                    nums.append(int(m.group(1)))
+                    if str(item.get("value") or "").strip() == vals["user_id"]:
+                        raise ValueError("Bu Telegram ID Render ENV'da allaqachon OBUNA sifatida mavjud.")
+            n = max(nums, default=0) + 1
+            pairs = [(f"OBUNA{n}", vals["user_id"]),
+                     (f"TELEGRAM_API_ID{n}", vals["api_id"]),
+                     (f"TELEGRAM_API_HASH{n}", vals["api_hash"]),
+                     (f"TELEGRAM_SESSION{n}", vals["session"])]
+            for key, value in pairs:
+                await render_api.upsert_env_var(account["key"], service_id, key, value)
+                added_keys.append(key)
+            deploy = await render_api.trigger_deploy(account["key"], service_id)
+            await update.message.reply_text(
+                f"✅ <b>OBUNA{n}</b> Render ENV'ga qo'shildi.\n"
+                f"🆔 ID: <code>{vals['user_id']}</code>\n"
+                "🔄 Deploy ishga tushirildi. Deploy tugagach obunani alohida faollashtiring.\n"
+                "🔐 Maxfiy qiymatlar chatda qayta ko'rsatilmaydi.", parse_mode="HTML")
+            logger.info("OBUNA_ENV_ADDED number=%s user_id=%s service_id=%s", n, vals["user_id"], service_id)
+        except Exception as exc:
+            for key in added_keys:
+                try:
+                    await render_api.delete_env_var(account["key"], service_id, key)
+                except Exception:
+                    logger.error("OBUNA_ENV_ROLLBACK_FAILED key=%s service_id=%s", key, service_id)
+            logger.exception("OBUNA_ENV_ADD_FAILED")
+            await update.message.reply_text("❌ Render ENV qo'shishda xato: " + _esc(render_api.human_error(exc)))
+        context.user_data.pop("dev_action", None)
+        return DEV_MENU
+    else:
+        return DEV_MENU
+    await update.message.reply_text("🔐 " + prompt)
+    return DEV_WAIT_TEXT
+
+
 # ============================================================
 # /developer kirish nuqtasi va callback'lar
 # ============================================================
@@ -643,6 +796,48 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if action == "menu":
         await _safe_edit_query(query, _main_menu_text(), reply_markup=_main_menu_keyboard(), parse_mode="HTML")
+        return DEV_MENU
+
+    # ---------- 👤 OBUNA ----------
+    if action == "obuna":
+        await _safe_edit_query(query, "👤 <b>OBUNA boshqaruvi</b>\n\nBo'limni tanlang:",
+                               reply_markup=_obuna_keyboard(), parse_mode="HTML")
+        return DEV_MENU
+    if action == "obadd":
+        return await _obuna_add_start(query, context)
+    if action == "obsvc":
+        sid = parts[2]
+        account_id = (context.user_data.get("obuna_service_accounts") or {}).get(sid)
+        if not account_id:
+            await _safe_edit_query(query, "❌ Render servis hisobi topilmadi.",
+                                   reply_markup=_back_keyboard("dev:obadd"))
+            return DEV_MENU
+        context.user_data["dev_action"] = {"type": "obuna_add_user", "stage": "user_id",
+                                           "service_id": sid, "account_id": account_id, "values": {}}
+        await _safe_edit_query(query, "➕ <b>Obuna qo'shish</b> — 1/4\n\nTelegram foydalanuvchi ID raqamini yuboring.",
+                               reply_markup=_back_keyboard("dev:obuna"), parse_mode="HTML")
+        return DEV_WAIT_TEXT
+    if action in ("oblist", "obreport"):
+        text, keyboard = _obuna_list()
+        if action == "obreport":
+            text = "📊 <b>Obunalar hisobi</b>\n\n" + text
+        await _safe_edit_query(query, text, reply_markup=keyboard, parse_mode="HTML")
+        return DEV_MENU
+    if action == "obuser":
+        text, keyboard = _obuna_detail(int(parts[2]))
+        await _safe_edit_query(query, text, reply_markup=keyboard, parse_mode="HTML")
+        return DEV_MENU
+    if action in ("obact", "obdeact", "obpause", "obresume"):
+        uid = int(parts[2])
+        if uid not in config.SUBSCRIBER_IDS:
+            await _safe_edit_query(query, "❌ OBUNA(n) topilmadi.", reply_markup=_back_keyboard("dev:oblist"))
+            return DEV_MENU
+        if action == "obact": storage.activate_subscription(uid)
+        elif action == "obdeact": storage.deactivate_subscription(uid)
+        elif action == "obpause": storage.pause_subscription(uid)
+        else: storage.resume_subscription(uid)
+        text, keyboard = _obuna_detail(uid)
+        await _safe_edit_query(query, "✅ Holat yangilandi.\n\n" + text, reply_markup=keyboard, parse_mode="HTML")
         return DEV_MENU
 
     # ---------- 📢 Reklama ----------
@@ -1109,6 +1304,13 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     action = context.user_data.get("dev_action") or {}
     action_type = action.get("type")
     raw_value = update.message.text.strip()
+
+    if action_type == "obuna_add_user":
+        try:
+            await update.message.delete()
+        except Exception:
+            pass
+        return await _obuna_text_input(action, update, context, raw_value)
 
     # Xavfsizlik uchun: maxfiy qiymat (ENV, sessiya...) chatda uzoq turmasin.
     try:

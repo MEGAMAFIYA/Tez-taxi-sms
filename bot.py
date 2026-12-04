@@ -38,6 +38,7 @@ import cancel_registry
 import config
 import render_keepalive
 import telegram_mtproto
+import storage
 from config import TELEGRAM_TOKEN
 from handlers import ads, developer, mention_dispatch
 
@@ -174,7 +175,10 @@ async def _start_cmd(update: Update, context):
     if user and user.id in config.ADMIN_IDS:
         await update.message.reply_text("👋 Salom! To'liq boshqaruv paneli uchun /developer ni yuboring.")
     elif user and user.id in config.SUBSCRIBER_IDS:
-        await update.message.reply_text("👋 Salom! Reklama xizmatidan foydalanish uchun /reklama ni yuboring.")
+        if storage.get_subscription(user.id).get("status") == "active":
+            await update.message.reply_text("👋 Salom! Reklama xizmatidan foydalanish uchun /reklama ni yuboring.")
+        else:
+            await update.message.reply_text("👋 Salom! Obunangiz hali faol emas. Bot egasi ruxsat bergach /reklama ishlaydi.")
     else:
         await update.message.reply_text("👋 Salom! Sizda botdan foydalanish uchun ruxsat yo'q.")
 
@@ -266,7 +270,10 @@ async def _subscriber_ads_entry(update, context):
     user = update.effective_user
     subscriber = config.subscriber_for_user(user.id) if user else None
     if not subscriber:
-        await update.message.reply_text("🚫 /reklama faqat OBUNA(n) ro'yxatidagi foydalanuvchilar uchun.")
+        await update.message.reply_text("🚫 Siz OBUNA(n) ro'yxatida emassiz.")
+        return ConversationHandler.END
+    if storage.get_subscription(user.id).get("status") != "active":
+        await update.message.reply_text("⛔ Obunangiz faol emas. Bot egasi obunani faollashtirishi kerak.")
         return ConversationHandler.END
     context.user_data.clear()
     context.user_data["ad_account_idx"] = int(subscriber["client_idx"])
@@ -294,8 +301,9 @@ async def _subscriber_ads_callback(update, context):
     await query.answer()
     user = update.effective_user
     subscriber = config.subscriber_for_user(user.id) if user else None
-    if not subscriber or context.user_data.get("ad_account_idx") != int(subscriber["client_idx"]):
-        await query.edit_message_text("🚫 Ruxsat yo'q. /reklama buyrug'ini qayta yuboring.")
+    if (not subscriber or context.user_data.get("ad_account_idx") != int(subscriber["client_idx"])
+            or storage.get_subscription(user.id).get("status") != "active"):
+        await query.edit_message_text("⛔ Obuna faol emas yoki ruxsat yo'q. /reklama buyrug'ini qayta yuboring.")
         return ConversationHandler.END
     parts = (query.data or "").split(":")
     action = parts[1] if len(parts) > 1 else ""
@@ -311,7 +319,8 @@ async def _subscriber_ads_callback(update, context):
 async def _subscriber_ads_text(update, context):
     user = update.effective_user
     subscriber = config.subscriber_for_user(user.id) if user else None
-    if not subscriber or context.user_data.get("ad_account_idx") != int(subscriber["client_idx"]):
+    if (not subscriber or context.user_data.get("ad_account_idx") != int(subscriber["client_idx"])
+            or storage.get_subscription(user.id).get("status") != "active"):
         return ConversationHandler.END
     action = context.user_data.get("dev_action") or {}
     if not str(action.get("type", "")).startswith("ads_"):
