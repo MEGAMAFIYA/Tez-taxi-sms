@@ -30,6 +30,7 @@ xabardor qilinadi — bot behuda har daqiqada xato olib turmaydi.
 
 import asyncio
 import html
+import io
 import logging
 import re
 import uuid
@@ -53,7 +54,7 @@ RESTART_FIRST_DELAY_SEC = 60  # qayta ishga tushgandan keyin birinchi yuborishga
 BUTTON_LABEL = "🚕 TEZ TAXI"
 
 ACTIONS = {"ads", "adsadd", "adsview", "adsdel", "adsdelyes", "adsmin", "adssec", "adsok",
-           "adsedit", "adseditf", "adseditmin", "adseditsec", "adspause", "adsplay"}
+           "adsedit", "adseditf", "adseditmin", "adseditsec", "adspause", "adsplay", "adsskipphoto"}
 
 # Bu xatolar takrorlanmaydi — yuborishning o'zi imkonsiz bo'lib qolgan (Telethon
 # xato klasslari nomi bo'yicha tekshiriladi: Telethon testlarda bo'lmasligi mumkin).
@@ -271,6 +272,21 @@ def text_prompt_text(chat_title: str) -> str:
     )
 
 
+def photo_prompt_text() -> str:
+    return (
+        "🖼 <b>Reklama rasmi</b>\n\n"
+        "Matn bilan birga yuboriladigan rasmni jo'nating. "
+        "Agar rasm kerak bo'lmasa, <b>Rasmsiz davom etish</b> tugmasini bosing."
+    )
+
+
+def photo_prompt_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("➡️ Rasmsiz davom etish", callback_data="dev:adsskipphoto")],
+        [InlineKeyboardButton("⬅️ Orqaga", callback_data="dev:ads")],
+    ])
+
+
 def minutes_prompt_text() -> str:
     return (
         "➕ <b>Reklama qo'shish</b> — 3/3\n\n"
@@ -297,7 +313,8 @@ def confirm_text(action: dict) -> str:
         "✅ <b>Tasdiqlang</b>\n\n"
         f"📍 Guruh: <b>{_esc(action['chat_title'])}</b> (<code>{action['chat_id']}</code>)\n"
         f"⏱ Interval: <b>{interval_label(action)}</b>\n\n"
-        f"💬 Matn:\n{_esc(_preview(action['text'], 600))}\n\n"
+        f"💬 Matn:\n{_esc(_preview(action['text'], 600))}\n"
+        + ("🖼 Rasm: biriktirilgan\n" if action.get("photo_file_id") else "🖼 Rasm: yo'q\n") + "\n"
         "Tasdiqlasangiz, birinchi xabar <b>darhol</b> yuboriladi, keyin "
         f"{interval_label(action)} takrorlanadi."
     )
@@ -497,13 +514,20 @@ async def check_group(raw: str, account_idx: int | None = None):
 # Yuborish va fon rejasi
 # ============================================================
 
-async def send_ad(ad: dict):
-    """Reklamani guruhga AKKAUNT nomidan yuboradi: akkaunt "@Bot ad:<id>" inline natijasini
-    guruhga yuboradi — shu tufayli xabar ostida botga o'tish tugmasi bo'ladi."""
+async def send_ad(ad: dict, application=None):
+    """Rasm bo'lsa avval Telegram user akkaunti orqali rasmni guruhga yuklaydi,
+    so'ng matn + bot tugmasini inline natija orqali yuboradi. Rasmsiz eski oqim saqlanadi."""
     from handlers import mention_dispatch
     ad_account_idx = int(ad.get("account_idx", 1))
     client = await (_account_client() if ad_account_idx == 1 else _account_client(ad_account_idx))
     entity = await _resolve_entity(client, int(ad["chat_id"]))
+    if ad.get("photo_file_id"):
+        if application is None:
+            raise RuntimeError("Rasmni yuklash uchun bot application konteksti topilmadi.")
+        tg_file = await application.bot.get_file(ad["photo_file_id"])
+        photo_bytes = await tg_file.download_as_bytearray()
+        await client.send_file(entity, file=io.BytesIO(bytes(photo_bytes)),
+                               file_name="tez_taxi_reklama.jpg")
     results = await client.inline_query(mention_dispatch.get_bot_username(), f"ad:{ad['id']}", entity=entity)
     if not results:
         raise RuntimeError("Bot reklama uchun inline natija qaytarmadi (bot ishlayaptimi / inline yoqilganmi?).")
@@ -517,10 +541,10 @@ async def on_inline_ad_query(update, context):
     ad_id = inline.query.strip()[3:].strip()
     ad = storage.get_ad(ad_id)
     uid = getattr(inline.from_user, "id", None)
+    expected_idx = int(ad.get("account_idx", 1)) if ad else None
     allowed_idx = _session_users.get(int(uid)) if uid is not None else None
     if uid is not None and _session_user_id == int(uid):
         allowed_idx = _session_user_idx or expected_idx
-    expected_idx = int(ad.get("account_idx", 1)) if ad else None
     legacy_session_owner = (uid is not None and _session_user_id == int(uid)
                             and expected_idx == (_session_user_idx or 1))
     allowed = (uid in config.ADMIN_IDS and ad and expected_idx == 1) or legacy_session_owner or (
@@ -573,7 +597,7 @@ async def _ad_loop(application, ad_id: str, first_delay: float):
         if ad.get("paused"):
             return  # ⏸ pauzaga qo'yilgan — ▶️ bosilganda qayta ishga tushiriladi
         try:
-            await send_ad(ad)
+            await send_ad(ad, application)
             failures = 0
             delay = interval_seconds(ad)
         except asyncio.CancelledError:
@@ -638,7 +662,7 @@ def resume_ad(application, ad_id: str) -> dict | None:
 
 async def activate(application, *, chat_id: int, chat_title: str, text: str,
                    interval_min: int, created_by: int, interval_sec: int | None = None,
-                   account_idx: int | None = None) -> dict:
+                   account_idx: int | None = None, photo_file_id: str | None = None) -> dict:
     """Reklamani saqlaydi, birinchi xabarni DARHOL yuboradi (shu bilan guruh/huquq ham
     tekshiriladi) va takroriy yuborishni boshlaydi. Birinchi yuborish muvaffaqiyatsiz
     bo'lsa — reklama o'chiriladi (hech narsa qolmaydi) va xato ko'tariladi.
@@ -646,9 +670,9 @@ async def activate(application, *, chat_id: int, chat_title: str, text: str,
     if len([a for a in storage.get_ads() if int(a.get("created_by", 0)) == int(created_by)]) >= storage.MAX_ADS:
         raise ValueError(f"Faol reklamalar soni chegarasi ({storage.MAX_ADS}) to'lgan.")
     ad = storage.add_ad(chat_id, chat_title, text, interval_min, created_by,
-                        interval_sec=interval_sec, account_idx=account_idx)
+                        interval_sec=interval_sec, account_idx=account_idx, photo_file_id=photo_file_id)
     try:
-        await send_ad(ad)
+        await send_ad(ad, application)
     except BaseException:
         storage.remove_ad(ad["id"])
         raise
@@ -803,6 +827,18 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
                    reply_markup=menu_keyboard(user_id), parse_mode="HTML")
         return DEV_MENU
 
+    if action == "adsskipphoto":
+        pending = context.user_data.get("dev_action") or {}
+        if pending.get("type") != "ads_photo":
+            await edit(query, "⚠️ Reklama sessiyasi topilmadi. Qaytadan boshlang.",
+                       reply_markup=_back("dev:ads"), parse_mode="HTML")
+            return DEV_MENU
+        pending["type"] = "ads_minutes"
+        pending.pop("photo_file_id", None)
+        context.user_data["dev_action"] = pending
+        await edit(query, minutes_prompt_text(), reply_markup=minutes_keyboard(), parse_mode="HTML")
+        return DEV_WAIT_TEXT
+
     if action in ("adsmin", "adssec"):
         unit = "sec" if action == "adssec" else "min"
         lo, hi = (MIN_SEC, MAX_SEC) if unit == "sec" else (MIN_INTERVAL, MAX_INTERVAL)
@@ -841,6 +877,7 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
                 interval_sec=pending.get("interval_sec"),
                 created_by=update.effective_user.id,
                 account_idx=account_idx or 1,
+                photo_file_id=pending.get("photo_file_id"),
             )
         except Exception as exc:
             logger.warning("📢 Reklamani faollashtirib bo'lmadi: %s: %s", type(exc).__name__, exc)
@@ -967,12 +1004,23 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
         # text_html: admin yozgan qalin/kursiv/havola formatlarini HTML ko'rinishida saqlaydi
         # (<, >, & belgilari o'zi escape qilinadi, shuning uchun parse_mode="HTML" xavfsiz).
         context.user_data["dev_action"] = {
-            "type": "ads_minutes",
+            "type": "ads_photo",
             "chat_id": action["chat_id"],
             "chat_title": action["chat_title"],
             "text": message.text_html,
         }
-        await edit_menu(context, minutes_prompt_text(), minutes_keyboard())
+        await edit_menu(context, photo_prompt_text(), photo_prompt_keyboard())
+        return DEV_WAIT_TEXT
+
+    if kind == "ads_photo":
+        if not getattr(message, "photo", None):
+            context.user_data["dev_action"] = action
+            await edit_menu(context, "⚠️ Iltimos, rasmni Telegram orqali yuboring yoki rasmsiz davom etish tugmasini bosing.\n\n" + photo_prompt_text(), photo_prompt_keyboard())
+            return DEV_WAIT_TEXT
+        action["photo_file_id"] = message.photo[-1].file_id
+        action["type"] = "ads_minutes"
+        context.user_data["dev_action"] = action
+        await edit_menu(context, "✅ Rasm qabul qilindi.\n\n" + minutes_prompt_text(), minutes_keyboard())
         return DEV_WAIT_TEXT
 
     if kind == "ads_minutes":

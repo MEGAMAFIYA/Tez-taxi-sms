@@ -180,7 +180,15 @@ async def _start_cmd(update: Update, context):
         else:
             await update.message.reply_text("👋 Salom! Obunangiz hali faol emas. Bot egasi ruxsat bergach /reklama ishlaydi.")
     else:
-        await update.message.reply_text("👋 Salom! Sizda botdan foydalanish uchun ruxsat yo'q.")
+        await update.message.reply_text(
+            "👋 Salom!\n\n"
+            "🚕 TEZ TAXI SMS xizmatidan foydalanish uchun obuna bo'ling.\n"
+            "💬 <b>Obuna bo'lish uchun adminga bog'laning.</b>",
+            parse_mode="HTML",
+            reply_markup=telegram.InlineKeyboardMarkup([[
+                telegram.InlineKeyboardButton("👨‍💻 Adminga bog'lanish", url="https://t.me/UZARMYDavron")
+            ]]),
+        )
 
 
 async def _cancel_cmd(update: Update, context):
@@ -346,6 +354,7 @@ def build_subscriber_ads_conv():
             developer.DEV_MENU: [CallbackQueryHandler(_subscriber_ads_callback, pattern=r"^dev:(?:ads.*|menu)$")],
             developer.DEV_WAIT_TEXT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, _subscriber_ads_text),
+                MessageHandler(filters.PHOTO, _subscriber_ads_text),
                 CallbackQueryHandler(_subscriber_ads_callback, pattern=r"^dev:(?:ads.*|menu)$"),
             ],
         },
@@ -365,6 +374,7 @@ def build_developer_conv():
             ],
             developer.DEV_WAIT_TEXT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, developer.on_text),
+                MessageHandler(filters.PHOTO, developer.on_text),
                 CallbackQueryHandler(developer.on_callback, pattern="^dev:"),
             ],
             developer.DEV_WAIT_ENVPDF: [

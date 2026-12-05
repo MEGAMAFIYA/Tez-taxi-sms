@@ -786,7 +786,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Har qanday navigatsiya oldingi "kutilayotgan matn kiritish" holatini tozalaydi;
     # reklama/guruh tasdiqlash tugmalari esa holatni saqlab qoladi.
-    if action not in ("adsmin", "adssec", "adsok", "grpok"):
+    if action not in ("adsmin", "adssec", "adsok", "adsskipphoto", "grpok"):
         context.user_data.pop("dev_action", None)
 
     # ---------- Asosiy menyu ----------
@@ -1304,7 +1304,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     action = context.user_data.get("dev_action") or {}
     action_type = action.get("type")
-    raw_value = update.message.text.strip()
+    raw_value = (update.message.text or "").strip()
 
     if action_type == "obuna_add_user":
         try:

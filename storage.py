@@ -133,7 +133,8 @@ def set_group_setting(key: str, value) -> None:
 
 
 def add_ad(chat_id: int, chat_title: str, text: str, interval_min: int, created_by: int,
-           interval_sec: int | None = None, account_idx: int | None = None) -> dict:
+           interval_sec: int | None = None, account_idx: int | None = None,
+           photo_file_id: str | None = None) -> dict:
     with _lock:
         if len(_data["ads"]) >= MAX_ADS:
             raise ValueError(f"Faol reklamalar soni chegarasi ({MAX_ADS}) to'lgan.")
@@ -142,6 +143,7 @@ def add_ad(chat_id: int, chat_title: str, text: str, interval_min: int, created_
             "chat_id": int(chat_id),
             "chat_title": str(chat_title or "")[:120],
             "text": str(text),
+            "photo_file_id": str(photo_file_id) if photo_file_id else None,
             "interval_min": int(interval_min),
             "interval_sec": int(interval_sec) if interval_sec else None,  # berilsa — daqiqa o'rniga soniyada
             "paused": False,                                               # ⏸ pauzada bo'lsa yuborilmaydi

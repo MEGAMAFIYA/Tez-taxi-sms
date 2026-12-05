@@ -379,6 +379,8 @@ class DevFlow(AdsBase):
         self.assertEqual(ctx.user_data["dev_action"]["type"], "ads_text")
         msg = types.SimpleNamespace(text="Salom <dunyo>", text_html="<b>Salom</b> &lt;dunyo&gt;")
         await ads.handle_dev_text(ctx.user_data["dev_action"], types.SimpleNamespace(message=msg), ctx, "MENU", "TEXT")
+        self.assertEqual(ctx.user_data["dev_action"]["type"], "ads_photo")
+        await ads.handle_dev_callback("adsskipphoto", ["dev", "adsskipphoto"], upd, ctx, None, "MENU", "TEXT")
         self.assertEqual(ctx.user_data["dev_action"]["type"], "ads_minutes")
 
         r = await say("11")  # noto'g'ri daqiqa
