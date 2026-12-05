@@ -324,7 +324,7 @@ async def _subscriber_ads_callback(update, context):
     if action == "menu":
         action = "ads"
         parts[1] = "ads"
-    if action not in ("adsmin", "adssec", "adsok"):
+    if action not in ("adsmin", "adssec", "adsok", "adsskipphoto"):
         context.user_data.pop("dev_action", None)
     return await ads.handle_dev_callback(action, parts, update, context, query,
                                          developer.DEV_MENU, developer.DEV_WAIT_TEXT)
@@ -354,7 +354,7 @@ def build_subscriber_ads_conv():
             developer.DEV_MENU: [CallbackQueryHandler(_subscriber_ads_callback, pattern=r"^dev:(?:ads.*|menu)$")],
             developer.DEV_WAIT_TEXT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, _subscriber_ads_text),
-                MessageHandler(filters.PHOTO, _subscriber_ads_text),
+                MessageHandler(filters.PHOTO | filters.Document.IMAGE, _subscriber_ads_text),
                 CallbackQueryHandler(_subscriber_ads_callback, pattern=r"^dev:(?:ads.*|menu)$"),
             ],
         },
@@ -374,7 +374,7 @@ def build_developer_conv():
             ],
             developer.DEV_WAIT_TEXT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, developer.on_text),
-                MessageHandler(filters.PHOTO, developer.on_text),
+                MessageHandler(filters.PHOTO | filters.Document.IMAGE, developer.on_text),
                 CallbackQueryHandler(developer.on_callback, pattern="^dev:"),
             ],
             developer.DEV_WAIT_ENVPDF: [

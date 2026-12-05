@@ -362,6 +362,28 @@ class DevFlow(AdsBase):
         self.assertEqual(ctx.user_data["dev_action"]["type"], "ads_text")
         self.assertEqual(ctx.user_data["dev_action"]["chat_id"], -1001276198486)
 
+    async def test_photo_with_caption_and_photo_only(self):
+        ctx = types.SimpleNamespace(user_data={}, application=None)
+        photo = [types.SimpleNamespace(file_id="small"), types.SimpleNamespace(file_id="BIG")]
+        upd = lambda m: types.SimpleNamespace(message=m, effective_user=None)
+
+        # rasm + izoh bitta xabarda -> matn va rasm qabul qilinadi, daqiqa so'raladi
+        act = {"type": "ads_text", "chat_id": 1, "chat_title": "G"}
+        msg = types.SimpleNamespace(text=None, caption="Salom", caption_html="<b>Salom</b>", photo=photo, document=None)
+        await ads.handle_dev_text(act, upd(msg), ctx, "MENU", "TEXT")
+        d = ctx.user_data["dev_action"]
+        self.assertEqual((d["type"], d["photo_file_id"], d["text"]), ("ads_minutes", "BIG", "<b>Salom</b>"))
+
+        # avval faqat rasm, keyin matn
+        act = {"type": "ads_text", "chat_id": 1, "chat_title": "G"}
+        msg = types.SimpleNamespace(text=None, caption=None, caption_html=None, photo=photo, document=None)
+        await ads.handle_dev_text(act, upd(msg), ctx, "MENU", "TEXT")
+        self.assertEqual(ctx.user_data["dev_action"]["photo_file_id"], "BIG")
+        msg2 = types.SimpleNamespace(text="Matn", text_html="Matn", photo=None, document=None)
+        await ads.handle_dev_text(ctx.user_data["dev_action"], upd(msg2), ctx, "MENU", "TEXT")
+        d = ctx.user_data["dev_action"]
+        self.assertEqual((d["type"], d["photo_file_id"]), ("ads_minutes", "BIG"))
+
     async def test_full_flow(self):
         self.client = FakeClient({-1001234567890: Channel(1234567890, "G")})
         app = self.app()
@@ -648,3 +670,4 @@ class CancelRegistryTest(unittest.IsolatedAsyncioTestCase):
         cancel_registry.track(5, 5, asyncio.current_task())
         self.assertEqual(cancel_registry.cancel_user_jobs(5, 5), 0)
         cancel_registry.untrack(5, 5, asyncio.current_task())
+

@@ -900,6 +900,26 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
     return DEV_MENU
 
 
+def _msg_text(message) -> str:
+    """Oddiy matn yoki rasm tagidagi izoh (caption)."""
+    return (getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
+
+
+def _msg_html(message) -> str:
+    return getattr(message, "text_html", None) or getattr(message, "caption_html", None) or ""
+
+
+def _msg_photo_id(message):
+    """Rasm file_id: oddiy rasm yoki rasm sifatida yuborilgan fayl (document)."""
+    photos = getattr(message, "photo", None)
+    if photos:
+        return photos[-1].file_id
+    doc = getattr(message, "document", None)
+    if doc and str(getattr(doc, "mime_type", "") or "").startswith("image/"):
+        return doc.file_id
+    return None
+
+
 async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
     """Reklama qo'shish oqimidagi matnli javoblar (guruh ID, matn, daqiqa)."""
     from handlers import developer as dev
@@ -913,7 +933,8 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
         await edit_menu(context, "🚫 Bu reklamga ruxsatingiz yo'q.", menu_keyboard(user_id))
         return DEV_MENU
     message = update.message
-    raw = (message.text or "").strip()
+    raw = _msg_text(message)
+    photo_id = _msg_photo_id(message)
 
     if kind == "ads_edit_text":
         ad = storage.get_ad(action.get("ad_id"))
@@ -932,7 +953,7 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
             context.user_data["dev_action"] = action
             return DEV_WAIT_TEXT
         context.user_data.pop("dev_action", None)
-        ad = apply_edit(context.application, ad["id"], text=message.text_html)
+        ad = apply_edit(context.application, ad["id"], text=_msg_html(message))
         await edit_menu(context, "✅ Matn yangilandi.\n\n" + edit_menu_text(ad), edit_menu_keyboard(ad["id"]))
         return DEV_MENU
 
@@ -990,6 +1011,15 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
 
     if kind == "ads_text":
         if not raw:
+            # Faqat rasm yuborilgan bo'lsa — saqlab qo'yamiz, matnni so'raymiz.
+            if photo_id:
+                action["photo_file_id"] = photo_id
+                context.user_data["dev_action"] = action
+                await edit_menu(context, "✅ Rasm qabul qilindi. Endi reklama <b>matnini</b> yuboring.\n\n"
+                                + text_prompt_text(action["chat_title"]), _back("dev:ads"))
+                return DEV_WAIT_TEXT
+            await edit_menu(context, "⚠️ Iltimos, reklama matnini yuboring (yoki rasm + izoh).\n\n"
+                            + text_prompt_text(action["chat_title"]), _back("dev:ads"))
             context.user_data["dev_action"] = action
             return DEV_WAIT_TEXT
         if len(raw) > MAX_TEXT_LEN:
@@ -1003,21 +1033,29 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
             return DEV_WAIT_TEXT
         # text_html: admin yozgan qalin/kursiv/havola formatlarini HTML ko'rinishida saqlaydi
         # (<, >, & belgilari o'zi escape qilinadi, shuning uchun parse_mode="HTML" xavfsiz).
-        context.user_data["dev_action"] = {
+        photo_id = photo_id or action.get("photo_file_id")
+        nxt = {
             "type": "ads_photo",
             "chat_id": action["chat_id"],
             "chat_title": action["chat_title"],
-            "text": message.text_html,
+            "text": _msg_html(message),
         }
+        if photo_id:  # rasm allaqachon bor (rasm+izoh yoki avval yuborilgan) — rasm bosqichi o'tkaziladi
+            nxt["photo_file_id"] = photo_id
+            nxt["type"] = "ads_minutes"
+            context.user_data["dev_action"] = nxt
+            await edit_menu(context, "✅ Matn va rasm qabul qilindi.\n\n" + minutes_prompt_text(), minutes_keyboard())
+            return DEV_WAIT_TEXT
+        context.user_data["dev_action"] = nxt
         await edit_menu(context, photo_prompt_text(), photo_prompt_keyboard())
         return DEV_WAIT_TEXT
 
     if kind == "ads_photo":
-        if not getattr(message, "photo", None):
+        if not photo_id:
             context.user_data["dev_action"] = action
             await edit_menu(context, "⚠️ Iltimos, rasmni Telegram orqali yuboring yoki rasmsiz davom etish tugmasini bosing.\n\n" + photo_prompt_text(), photo_prompt_keyboard())
             return DEV_WAIT_TEXT
-        action["photo_file_id"] = message.photo[-1].file_id
+        action["photo_file_id"] = photo_id
         action["type"] = "ads_minutes"
         context.user_data["dev_action"] = action
         await edit_menu(context, "✅ Rasm qabul qilindi.\n\n" + minutes_prompt_text(), minutes_keyboard())
