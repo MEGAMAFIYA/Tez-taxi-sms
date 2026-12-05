@@ -526,8 +526,23 @@ async def send_ad(ad: dict, application=None):
             raise RuntimeError("Rasmni yuklash uchun bot application konteksti topilmadi.")
         tg_file = await application.bot.get_file(ad["photo_file_id"])
         photo_bytes = await tg_file.download_as_bytearray()
-        await client.send_file(entity, file=io.BytesIO(bytes(photo_bytes)),
-                               file_name="tez_taxi_reklama.jpg")
+        photo_bytes = bytes(photo_bytes)
+        # Telethon BytesIO'ni rasm deb faqat .name atributi (kengaytma) orqali taniydi;
+        # nomsiz bo'lsa "unnamed" fayl (document) bo'lib ketadi. Shuning uchun haqiqiy
+        # formatni baytlardan aniqlab, nom beramiz va force_document=False qilamiz.
+        if photo_bytes[:3] == b"\xff\xd8\xff":
+            _ext = "jpg"
+        elif photo_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+            _ext = "png"
+        elif photo_bytes[:4] == b"RIFF" and photo_bytes[8:12] == b"WEBP":
+            _ext = "webp"
+        elif photo_bytes[:6] in (b"GIF87a", b"GIF89a"):
+            _ext = "gif"
+        else:
+            _ext = "jpg"
+        photo_io = io.BytesIO(photo_bytes)
+        photo_io.name = f"tez_taxi_reklama.{_ext}"
+        await client.send_file(entity, file=photo_io, force_document=False)
     results = await client.inline_query(mention_dispatch.get_bot_username(), f"ad:{ad['id']}", entity=entity)
     if not results:
         raise RuntimeError("Bot reklama uchun inline natija qaytarmadi (bot ishlayaptimi / inline yoqilganmi?).")
