@@ -284,6 +284,7 @@ async def _subscriber_ads_entry(update, context):
         await update.message.reply_text("⛔ Obunangiz faol emas. Bot egasi obunani faollashtirishi kerak.")
         return ConversationHandler.END
     context.user_data.clear()
+    context.user_data["subscriber_ads_mode"] = True
     context.user_data["ad_account_idx"] = int(subscriber["client_idx"])
     # Akkaunt mavjudligini va egasini tekshirish; boshqa sessiyaga fallback yo'q.
     from handlers import ads as ads_ui
@@ -354,7 +355,6 @@ def build_subscriber_ads_conv():
             developer.DEV_MENU: [CallbackQueryHandler(_subscriber_ads_callback, pattern=r"^dev:(?:ads.*|menu)$")],
             developer.DEV_WAIT_TEXT: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, _subscriber_ads_text),
-                MessageHandler(filters.PHOTO | filters.Document.IMAGE, _subscriber_ads_text),
                 CallbackQueryHandler(_subscriber_ads_callback, pattern=r"^dev:(?:ads.*|menu)$"),
             ],
         },

@@ -543,17 +543,43 @@ async def send_ad(ad: dict, application=None):
         photo_io = io.BytesIO(photo_bytes)
         photo_io.name = f"tez_taxi_reklama.{_ext}"
         await client.send_file(entity, file=photo_io, force_document=False)
+    # Avval botga o'tish tugmasi bilan yuboramiz. Guruh URL tugmasini taqiqlagan
+    # bo'lsa, ayni reklamani tugmasiz ko'rinishda qayta urinib ko'ramiz.
     results = await client.inline_query(mention_dispatch.get_bot_username(), f"ad:{ad['id']}", entity=entity)
     if not results:
         raise RuntimeError("Bot reklama uchun inline natija qaytarmadi (bot ishlayaptimi / inline yoqilganmi?).")
-    await results[0].click(entity)
+    try:
+        await results[0].click(entity)
+        logger.info("AD_SEND_OK id=%s chat_id=%s button=present", ad['id'], ad['chat_id'])
+    except Exception as first_exc:
+        name = type(first_exc).__name__
+        if name in _WAIT_ERRORS or _is_permanent(first_exc):
+            raise
+        logger.warning("AD_SEND_BUTTON_FAILED id=%s chat_id=%s error=%s: %s; retry_without_button=1",
+                       ad['id'], ad['chat_id'], name, first_exc)
+        plain_results = await client.inline_query(mention_dispatch.get_bot_username(), f"ad:{ad['id']}:plain", entity=entity)
+        if not plain_results:
+            raise RuntimeError(f"Botga o'tish tugmasi bilan yuborilmadi ({name}: {first_exc}); tugmasiz inline natija ham kelmadi.") from first_exc
+        try:
+            await plain_results[0].click(entity)
+            logger.info("AD_SEND_OK id=%s chat_id=%s button=removed fallback=1", ad['id'], ad['chat_id'])
+        except Exception as second_exc:
+            logger.error("AD_SEND_FAILED id=%s chat_id=%s button_retry_error=%s: %s; plain_retry_error=%s: %s",
+                         ad['id'], ad['chat_id'], name, first_exc, type(second_exc).__name__, second_exc)
+            raise RuntimeError(
+                "Reklama tugma bilan ham, tugmasiz ham yuborilmadi. "
+                f"Tugmali urinish: {describe_error(first_exc)}. "
+                f"Tugmasiz urinish: {describe_error(second_exc)}"
+            ) from second_exc
 
 
 async def on_inline_ad_query(update, context):
     """Akkaunt "@Bot ad:<id>" so'raganda: reklama matni + botga o'tish tugmasi bilan natija."""
     from telegram import InlineQueryResultArticle, InputTextMessageContent
     inline = update.inline_query
-    ad_id = inline.query.strip()[3:].strip()
+    query_value = inline.query.strip()[3:].strip()
+    plain_mode = query_value.endswith(":plain")
+    ad_id = query_value[:-6] if plain_mode else query_value
     ad = storage.get_ad(ad_id)
     uid = getattr(inline.from_user, "id", None)
     expected_idx = int(ad.get("account_idx", 1)) if ad else None
@@ -573,7 +599,7 @@ async def on_inline_ad_query(update, context):
         title="📢 Reklama",
         description=_preview(ad["text"], 100),
         input_message_content=InputTextMessageContent(ad["text"], parse_mode="HTML"),
-        reply_markup=build_markup(),
+        reply_markup=None if plain_mode else build_markup(),
     )
     await inline.answer([result], cache_time=0, is_personal=True)
 
@@ -613,15 +639,39 @@ async def _ad_loop(application, ad_id: str, first_delay: float):
             return  # ⏸ pauzaga qo'yilgan — ▶️ bosilganda qayta ishga tushiriladi
         try:
             await send_ad(ad, application)
+            if delay > interval_seconds(ad):
+                logger.info("AD_SEND_RESUMED_OK id=%s chat_id=%s after_wait=%.1fs", ad_id, ad.get("chat_id"), delay)
+                try:
+                    await application.bot.send_message(
+                        chat_id=ad["created_by"],
+                        text=f"✅ Kechiktirilgan reklama yuborildi: { _esc(ad.get('chat_title') or ad['chat_id']) }",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
             failures = 0
             delay = interval_seconds(ad)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             name = type(exc).__name__
-            if name in _WAIT_ERRORS:
-                delay = float(getattr(exc, "seconds", 30)) + 1
-                logger.warning("📢 Telegram cheklovi (%s): id=%s, %s soniyadan keyin qayta uriniladi.", name, ad_id, delay)
+            if name in _WAIT_ERRORS or getattr(exc, "retry_after", None) is not None:
+                # FloodWait/SlowMode — vaqtinchalik cheklov. Reklamani to'xtatmaymiz:
+                # Telegram ruxsat bergan vaqtda aynan shu xabar qayta yuboriladi.
+                wait_for = float(getattr(exc, "seconds", None) or getattr(exc, "retry_after", None) or 30) + 1
+                delay = wait_for
+                logger.warning("AD_SEND_DEFERRED_RATE_LIMIT id=%s chat_id=%s wait_seconds=%.1f reason=%s",
+                               ad_id, ad.get("chat_id"), wait_for, describe_error(exc))
+                try:
+                    await application.bot.send_message(
+                        chat_id=ad["created_by"],
+                        text=(f"⏳ Reklama vaqtincha kechiktirildi. Guruh: { _esc(ad.get('chat_title') or ad['chat_id']) }\n"
+                              f"Sabab: {_esc(describe_error(exc))}\n"
+                              f"Taxminan {int(wait_for)} soniyadan keyin avtomatik qayta yuboraman."),
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
                 continue
             if _is_permanent(exc):
                 await _stop_with_notice(application, ad, describe_error(exc))
@@ -1049,8 +1099,9 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
         # text_html: admin yozgan qalin/kursiv/havola formatlarini HTML ko'rinishida saqlaydi
         # (<, >, & belgilari o'zi escape qilinadi, shuning uchun parse_mode="HTML" xavfsiz).
         photo_id = photo_id or action.get("photo_file_id")
+        subscriber_mode = bool(context.user_data.get("subscriber_ads_mode"))
         nxt = {
-            "type": "ads_photo",
+            "type": "ads_minutes" if subscriber_mode else "ads_photo",
             "chat_id": action["chat_id"],
             "chat_title": action["chat_title"],
             "text": _msg_html(message),
@@ -1062,6 +1113,9 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
             await edit_menu(context, "✅ Matn va rasm qabul qilindi.\n\n" + minutes_prompt_text(), minutes_keyboard())
             return DEV_WAIT_TEXT
         context.user_data["dev_action"] = nxt
+        if subscriber_mode:
+            await edit_menu(context, "✅ Reklama matni qabul qilindi.\n\n" + minutes_prompt_text(), minutes_keyboard())
+            return DEV_WAIT_TEXT
         await edit_menu(context, photo_prompt_text(), photo_prompt_keyboard())
         return DEV_WAIT_TEXT
 
