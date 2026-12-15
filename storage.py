@@ -4,14 +4,12 @@ Doimiy (persistent) saqlash — lite versiya.
 Faqat quyidagilar saqlanadi:
   - 📢 ads                    — guruh reklamalari (/developer > Reklama)
   - 👥 group_jobs / group_settings — Guruh bo'limi: to'xtab qolgan ishlar va sozlamalar
-  - 😴 keepalive              — Render "Uxlamaslik" ro'yxati
   - ☁️ render_pending_deploys — tugamagan deploy kuzatuvlari
 
 Saqlash: Upstash Redis -> Neon (Postgres) -> GitHub -> mahalliy app_data.json
 (qarang: config.persist_read / persist_write). Kalit nomlari (app_data.json /
 student_ai_app_data) ASL loyiha bilan BIR XIL — shuning uchun mavjud ma'lumotlar
-(reklamalar, uxlamaslik ro'yxati, guruh sozlamalari) yo'qolmaydi. Fayldagi boshqa
-(eski loyihaga tegishli) kalitlarga tegilmaydi va ular saqlanib qoladi.
+(reklamalar va guruh sozlamalari) yo'qolmaydi. Eski versiyadagi keepalive kaliti yuklashda olib tashlanadi; qolgan noma'lum kalitlar saqlanadi.
 
 Barcha yozish amallari _lock bilan himoyalangan va o'zgarishdan keyin tashqi
 saqlashga (debounce bilan) yoziladi.
@@ -34,7 +32,6 @@ _UPSTASH_KEY = "student_ai_app_data"
 _lock = threading.RLock()
 
 _DEFAULT_DATA = {
-    "keepalive": {},   # {"<render_service_id>": {"name","url","enabled_ts"}} — 😴 Render "Uxlamaslik" ro'yxati
     "group_jobs": {},  # {"collect"|"add"|"transfer": {...}} — 👥 Guruh: to'xtab qolgan ishlar
     "group_settings": {},  # {"add_batch": int, "add_delay": int, "tg_primary": ..., "tg_disabled": [...]}
     "ads": {},         # {"<ad_id>": {...}} — 📢 guruh reklamalari
@@ -64,9 +61,12 @@ def _load() -> dict:
 
     if not isinstance(data, dict):
         return _fresh_defaults()
+    # Eski versiyadagi keepalive sozlamalarini ataylab tashlab ketamiz: bu
+    # versiyada Render servislariga bot ichidan ping yuborish funksiyasi yo'q.
+    data.pop("keepalive", None)
     for k, v in _DEFAULT_DATA.items():
         data.setdefault(k, dict(v) if isinstance(v, dict) else list(v))
-    logger.info(f"{source} dan ma'lumotlar (reklama / guruh / uxlamaslik) yuklandi.")
+    logger.info(f"{source} dan ma'lumotlar (reklama / guruh) yuklandi.")
     return data
 
 
@@ -190,44 +190,8 @@ def remove_ad(ad_id: str) -> bool:
 
 
 # ============================================================
-# 😴 Render "Uxlamaslik" (keep-alive) ro'yxati
+# ☁️ Render deploy kuzatuvi
 # ============================================================
-# /developer > RENDER > servis > 😴 Uxlamaslik orqali yoqilgan servislar.
-# render_keepalive.py shu ro'yxatdagi URL larga har 5 daqiqada so'rov yuboradi.
-# Faqat yoqish/o'chirish saqlanadi (oxirgi ping natijasi xotirada turadi).
-
-def set_keepalive(service_id: str, name: str, url: str) -> dict:
-    url = str(url or "").strip()
-    if not url.startswith(("http://", "https://")):
-        raise ValueError("Uxlamaslik uchun to'g'ri http(s) URL kerak")
-    with _lock:
-        item = {"name": str(name)[:120], "url": str(url), "enabled_ts": time.time()}
-        _data["keepalive"][str(service_id)] = item
-        _save()
-    logger.info(f"😴 Uxlamaslik yoqildi: {name} ({service_id}).")
-    return dict(item)
-
-
-def remove_keepalive(service_id: str) -> bool:
-    with _lock:
-        removed = _data["keepalive"].pop(str(service_id), None) is not None
-        if removed:
-            _save()
-    if removed:
-        logger.info(f"😴 Uxlamaslik o'chirildi: {service_id}.")
-    return removed
-
-
-def get_keepalive(service_id: str) -> dict | None:
-    with _lock:
-        item = _data["keepalive"].get(str(service_id))
-        return dict(item) if item else None
-
-
-def get_all_keepalive() -> dict:
-    with _lock:
-        return {sid: dict(item) for sid, item in _data["keepalive"].items()}
-
 
 def add_render_pending_deploy(service_id: str, deploy_id: str, service_name: str = "") -> None:
     if not service_id or not deploy_id:

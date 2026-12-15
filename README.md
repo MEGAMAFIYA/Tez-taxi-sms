@@ -1,6 +1,6 @@
 # Student AI — lite
 
-Faqat: /developer > 📢 Reklama, 👥 Guruh, ☁️ RENDER + UptimeRobot uchun health-server.
+Faqat: /developer > 📢 Reklama, 👥 Guruh, ☁️ RENDER + UptimeRobot health endpointi. Render ichidagi keep-alive ping funksiyasi olib tashlangan.
 
 ## Render
 1. GitHub'ga yuklang. Render > New > Web Service, Python.
@@ -10,7 +10,11 @@ Faqat: /developer > 📢 Reklama, 👥 Guruh, ☁️ RENDER + UptimeRobot uchun 
 
 ## UptimeRobot
 Monitor turi HTTP(s), URL: `https://<servis>.onrender.com/health`, interval 5 daqiqa.
-(HEAD ham, GET ham 200 qaytaradi.)
+GET va HEAD qo'llab-quvvatlanadi. Bot ishga tushib Telegram bilan ulanishga tayyor bo'lgach 200;
+startup/shutdown vaqtida yoki PTB Application/Telegram updater ishlamayotganida 503 qaytariladi. UptimeRobot alohida servis emas: u aynan botning
+Render Web Service manziliga tashqi so'rov yuboradi. Render Free Web Service uxlagan bo'lsa,
+kiruvchi HTTP so'rovi uni uyg'otishi mumkin; limit/suspend holatidagi servisni esa monitoring
+chetlab o'ta olmaydi. `/developer > RENDER` ichida keep-alive yoqish/o'chirish tugmasi yo'q.
 
 ## Boshqarish
 Telegramda `/developer` (faqat ADMIN_IDS).

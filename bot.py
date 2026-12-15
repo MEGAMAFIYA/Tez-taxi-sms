@@ -4,12 +4,13 @@
 Bu botda faqat quyidagilar qoldirilgan:
   • /developer > 📢 Reklama     (handlers/ads.py)
   • /developer > 👥 Guruh       (handlers/groups.py)
-  • /developer > ☁️ RENDER      (render_api.py, render_env_pdf.py, render_keepalive.py)
-  • 🌐 HTTP health-server       (Render + UptimeRobot uchun: GET/HEAD -> 200)
+  • /developer > ☁️ RENDER      (render_api.py, render_env_pdf.py)
+  • 🌐 HTTP health-server       (UptimeRobot uchun; bot tayyor bo'lganda GET/HEAD -> 200)
 
 Render'da Web Service sifatida ishga tushiriladi (Start Command: `python bot.py`).
-UptimeRobot monitori botning ochiq URL manziliga (masalan https://nom.onrender.com/health)
-har 5 daqiqada so'rov yuboradi — shu tufayli bepul servis uxlab qolmaydi.
+UptimeRobot botning shu Web Service URL manzilidagi /health endpointiga so'rov yuboradi.
+Alohida keep-alive tsikli yo'q: kiruvchi HTTP so'rovi Render Free Web Service uxlagan bo'lsa
+uni uyg'otishi mumkin. Bot tayyor bo'lmaguncha endpoint 503 qaytaradi.
 """
 
 import asyncio
@@ -18,7 +19,7 @@ import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Thread
 
 import telegram.error
 from telegram import Update, BotCommand, BotCommandScopeChat, BotCommandScopeDefault
@@ -36,7 +37,6 @@ from telegram.ext import (
 
 import cancel_registry
 import config
-import render_keepalive
 import telegram_mtproto
 import storage
 from config import TELEGRAM_TOKEN
@@ -58,6 +58,14 @@ logger = logging.getLogger(__name__)
 # 🌐 HTTP HEALTH SERVER (Render port + UptimeRobot)
 # ============================================================
 
+BOT_READY = Event()
+BOT_APPLICATION = None
+
+
+def bot_is_ready() -> bool:
+    return health_status.is_bot_ready(BOT_READY, BOT_APPLICATION)
+
+
 class HealthHandler(BaseHTTPRequestHandler):
     """Har qanday GET/HEAD so'rovga 200 qaytaradi.
 
@@ -70,12 +78,18 @@ class HealthHandler(BaseHTTPRequestHandler):
     def _send_ok(self, with_body: bool) -> None:
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if path in ("/health", "/healthz", "/status"):
-            body = json.dumps({"status": "ok"}).encode("utf-8")
+            body = json.dumps({"status": "ok", "bot_ready": True}).encode("utf-8")
             ctype = "application/json; charset=utf-8"
         else:
             body = "Student AI bot ishlamoqda!".encode("utf-8")
             ctype = "text/plain; charset=utf-8"
-        self.send_response(200)
+        ready = bot_is_ready()
+        if not ready:
+            body = json.dumps({"status": "starting", "bot_ready": False}).encode("utf-8")
+            ctype = "application/json; charset=utf-8"
+        status_code = 200 if ready else 503
+        logger.info("HEALTH_CHECK path=%s status=%s bot_ready=%s", path, status_code, ready)
+        self.send_response(status_code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -88,10 +102,6 @@ class HealthHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         self._send_ok(False)
-
-    def do_POST(self):
-        # Ba'zi monitorlar POST yuboradi — ularga ham 200 qaytaramiz.
-        self._send_ok(True)
 
     def log_message(self, format, *args):  # sokin: har ping uchun log yozilmasin
         return
@@ -117,7 +127,7 @@ BOT_COMMANDS = [
 
 
 async def _post_init(application):
-    """Bot ishga tushganda: buyruqlar, username, saqlangan reklamalar / deploy kuzatuvi / uxlamaslik."""
+    """Bot ishga tushganda Telegram sozlamalari va saqlangan vazifalarni tiklaydi."""
     try:
         await application.bot.set_my_commands(BOT_COMMANDS, scope=BotCommandScopeDefault())
     except Exception:
@@ -157,17 +167,19 @@ async def _post_init(application):
     except Exception as e:
         logger.error("☁️ Deploy kuzatuvini tiklashda xato: %s", e, exc_info=True)
 
-    # 😴 Render "Uxlamaslik" fon tsikli (ro'yxat storage'da saqlanadi).
-    try:
-        render_keepalive.start()
-    except Exception as e:
-        logger.error("😴 Render keep-alive tsiklini ishga tushirishda xato: %s: %s", type(e).__name__, e, exc_info=True)
-
     # 📢 Saqlangan reklamalarni qayta rejalashtirish.
     try:
         ads.reschedule_all(application)
     except Exception as e:
         logger.error("📢 Reklamalarni qayta rejalashtirishda xato: %s: %s", type(e).__name__, e, exc_info=True)
+
+    BOT_READY.set()
+    logger.info("BOT_READY: Telegram sozlamalari tayyor")
+
+
+async def _post_shutdown(application):
+    BOT_READY.clear()
+    logger.info("BOT_STOPPING: health endpoint 503 qaytaradi")
 
 
 async def _start_cmd(update: Update, context):
@@ -393,14 +405,16 @@ def build_developer_conv():
 
 
 def main():
+    global BOT_APPLICATION
     if not TELEGRAM_TOKEN:
         print("❌ TELEGRAM_TOKEN o'rnatilmagan!")
         return
 
     print("🤖 Bot ishga tushmoqda...")
 
-    # Render port tekshiruvi va UptimeRobot uchun HTTP server DARHOL ishga tushadi.
-    Thread(target=start_health_server, daemon=True).start()
+    # Render porti darhol ochiladi; bot tayyor bo'lguncha /health 503 qaytaradi.
+    BOT_READY.clear()
+    Thread(target=start_health_server, daemon=True, name="health-http-server").start()
 
     CONCURRENT_UPDATES = 32
 
@@ -414,8 +428,10 @@ def main():
         .write_timeout(60)
         .pool_timeout(60)
         .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
         .build()
     )
+    BOT_APPLICATION = app
 
     # Python 3.13+ da main thread uchun implicit event loop har doim ham yaratilmaydi.
     try:
