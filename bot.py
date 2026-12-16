@@ -17,9 +17,11 @@ import asyncio
 import json
 import logging
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Event, Thread
+from logging.handlers import RotatingFileHandler
+from threading import Event, Thread, Lock
 
 import telegram.error
 from telegram import Update, BotCommand, BotCommandScopeChat, BotCommandScopeDefault
@@ -39,6 +41,7 @@ import cancel_registry
 import config
 import telegram_mtproto
 import storage
+import health_status
 from config import TELEGRAM_TOKEN
 from handlers import ads, developer, mention_dispatch
 
@@ -53,6 +56,16 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("telegram").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
+# Render stdout loglaridan tashqari lokal aylanuvchi diagnostika fayli.
+try:
+    _file_handler = RotatingFileHandler(
+        "runtime_diagnostics.log", maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
+    )
+    _file_handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    logging.getLogger().addHandler(_file_handler)
+except Exception:
+    logger.exception("DIAGNOSTICS_FILE_HANDLER_FAILED")
+
 
 # ============================================================
 # 🌐 HTTP HEALTH SERVER (Render port + UptimeRobot)
@@ -60,6 +73,9 @@ logger = logging.getLogger(__name__)
 
 BOT_READY = Event()
 BOT_APPLICATION = None
+WATCHDOG_ACTIVE = Event()
+WATCHDOG_HEARTBEAT_LOCK = Lock()
+WATCHDOG_LAST_HEARTBEAT = time.monotonic()
 
 
 def bot_is_ready() -> bool:
@@ -67,43 +83,52 @@ def bot_is_ready() -> bool:
 
 
 class HealthHandler(BaseHTTPRequestHandler):
-    """Har qanday GET/HEAD so'rovga 200 qaytaradi.
+    """/health — Render/UptimeRobot uyg'otishi uchun liveness (doim 200).
+    /ready — Telegram polling tayyorligini ko'rsatadi (tayyor bo'lmasa 503)."""
 
-    UptimeRobot (bepul reja) odatda HEAD yoki GET yuboradi — ikkalasi ham qo'llab-quvvatlanadi.
-    /health, /healthz, /ping, /uptime va / — hammasi bir xil ishlaydi."""
-
-    server_version = "StudentAI"
+    server_version = "TezTaxiHealth"
     sys_version = ""
 
-    def _send_ok(self, with_body: bool) -> None:
+    def _respond(self, with_body: bool) -> None:
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
-        if path in ("/health", "/healthz", "/status"):
-            body = json.dumps({"status": "ok", "bot_ready": True}).encode("utf-8")
-            ctype = "application/json; charset=utf-8"
+        ready, reason = health_status.readiness_details(BOT_READY, BOT_APPLICATION)
+        if path in ("/health", "/healthz", "/", "/ping"):
+            status_code = 200
+            payload = {"status": "alive", "bot_ready": ready, "reason": reason}
+        elif path in ("/ready", "/status"):
+            status_code = 200 if ready else 503
+            payload = {"status": "ready" if ready else "not_ready", "bot_ready": ready, "reason": reason}
         else:
-            body = "Student AI bot ishlamoqda!".encode("utf-8")
-            ctype = "text/plain; charset=utf-8"
-        ready = bot_is_ready()
-        if not ready:
-            body = json.dumps({"status": "starting", "bot_ready": False}).encode("utf-8")
-            ctype = "application/json; charset=utf-8"
-        status_code = 200 if ready else 503
-        logger.info("HEALTH_CHECK path=%s status=%s bot_ready=%s", path, status_code, ready)
+            status_code = 404
+            payload = {"status": "not_found", "path": path}
+
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        forwarded = self.headers.get("X-Forwarded-For", "")
+        client_ip = forwarded.split(",", 1)[0].strip() if forwarded else self.client_address[0]
+        user_agent = self.headers.get("User-Agent", "-")[:160]
+        log_method = logger.warning if status_code >= 500 else logger.info
+        log_method(
+            "UPTIMEROBOT_HTTP method=%s path=%s status=%s bot_ready=%s reason=%s client=%s ua=%r",
+            self.command, path, status_code, ready, reason, client_ip, user_agent
+        )
         self.send_response(status_code)
-        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         if with_body:
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                logger.warning("HEALTH_CLIENT_DISCONNECTED path=%s client=%s", path, client_ip)
 
     def do_GET(self):
-        self._send_ok(True)
+        self._respond(True)
 
     def do_HEAD(self):
-        self._send_ok(False)
+        self._respond(False)
 
-    def log_message(self, format, *args):  # sokin: har ping uchun log yozilmasin
+    def log_message(self, format, *args):
         return
 
 
@@ -111,10 +136,13 @@ def start_health_server() -> None:
     port = int(os.getenv("PORT", "10000"))
     try:
         server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-        print(f"🌐 HTTP server ishga tushdi: 0.0.0.0:{port}")
+        server.daemon_threads = True
+        logger.info("HTTP_HEALTH_SERVER_STARTED host=0.0.0.0 port=%s render_service_id=%s instance_id=%s",
+                    port, os.getenv("RENDER_SERVICE_ID", "unknown"), os.getenv("RENDER_INSTANCE_ID", "unknown"))
         server.serve_forever()
-    except Exception as e:
-        logger.error("HTTP server xatosi: %s", e, exc_info=True)
+    except Exception:
+        logger.exception("HTTP_HEALTH_SERVER_FATAL")
+        raise
 
 
 # ============================================================
@@ -124,6 +152,81 @@ def start_health_server() -> None:
 BOT_COMMANDS = [
     BotCommand("start", "Botni ishga tushirish"),
 ]
+
+
+async def _polling_watchdog(application):
+    """Polling va asyncio event-loop holatini kuzatadi."""
+    global WATCHDOG_LAST_HEARTBEAT
+    startup_deadline = asyncio.get_running_loop().time() + 180
+    with WATCHDOG_HEARTBEAT_LOCK:
+        WATCHDOG_LAST_HEARTBEAT = time.monotonic()
+    WATCHDOG_ACTIVE.set()
+    logger.info("POLLING_WATCHDOG_STARTED startup_timeout_seconds=180 check_interval_seconds=15")
+
+    while asyncio.get_running_loop().time() < startup_deadline:
+        updater = getattr(application, "updater", None)
+        with WATCHDOG_HEARTBEAT_LOCK:
+            WATCHDOG_LAST_HEARTBEAT = time.monotonic()
+        if application.running and updater is not None and updater.running:
+            BOT_READY.set()
+            logger.info("BOT_READY: Telegram polling ishga tushdi")
+            break
+        await asyncio.sleep(5)
+    else:
+        BOT_READY.clear()
+        logger.critical("POLLING_STARTUP_TIMEOUT: 180 soniyada Telegram polling ishga tushmadi; process restart so'raladi")
+        for handler in logging.getLogger().handlers:
+            try:
+                handler.flush()
+            except Exception:
+                pass
+        os._exit(1)
+
+    consecutive_failures = 0
+    while application.running:
+        await asyncio.sleep(10)
+        with WATCHDOG_HEARTBEAT_LOCK:
+            WATCHDOG_LAST_HEARTBEAT = time.monotonic()
+        updater = getattr(application, "updater", None)
+        polling_running = bool(updater is not None and updater.running)
+        if polling_running:
+            consecutive_failures = 0
+            continue
+        consecutive_failures += 1
+        BOT_READY.clear()
+        logger.critical(
+            "POLLING_WATCHDOG_FAILURE count=%s application_running=%s updater_present=%s updater_running=%s",
+            consecutive_failures, application.running, updater is not None, polling_running
+        )
+        if consecutive_failures >= 2:
+            logger.critical("POLLING_STOPPED: 2 tekshiruvda polling qaytmadi; Render restart uchun process exit qilinadi")
+            for handler in logging.getLogger().handlers:
+                try:
+                    handler.flush()
+                except Exception:
+                    pass
+            os._exit(1)
+
+
+def _event_loop_watchdog_thread() -> None:
+    """Asyncio loop qotib qolsa, boshqa thread buni aniqlab processni restartga beradi."""
+    while True:
+        time.sleep(15)
+        if not WATCHDOG_ACTIVE.is_set():
+            continue
+        with WATCHDOG_HEARTBEAT_LOCK:
+            age = time.monotonic() - WATCHDOG_LAST_HEARTBEAT
+        if age > 75:
+            logger.critical(
+                "EVENT_LOOP_STALLED: watchdog heartbeat %.1f sekund yangilanmadi; process restart so'raladi",
+                age
+            )
+            for handler in logging.getLogger().handlers:
+                try:
+                    handler.flush()
+                except Exception:
+                    pass
+            os._exit(1)
 
 
 async def _post_init(application):
@@ -173,13 +276,15 @@ async def _post_init(application):
     except Exception as e:
         logger.error("📢 Reklamalarni qayta rejalashtirishda xato: %s: %s", type(e).__name__, e, exc_info=True)
 
-    BOT_READY.set()
-    logger.info("BOT_READY: Telegram sozlamalari tayyor")
+    # post_init polling start'dan oldin chaqiriladi. Readiness'ni watchdog
+    # updater.running=True bo'lganidan keyingina yoqadi.
+    asyncio.create_task(_polling_watchdog(application), name="telegram-polling-watchdog")
+    logger.info("BOT_INITIALIZED: Telegram sozlamalari tayyor; polling start kutilmoqda")
 
 
 async def _post_shutdown(application):
     BOT_READY.clear()
-    logger.info("BOT_STOPPING: health endpoint 503 qaytaradi")
+    logger.info("BOT_STOPPING: /health liveness 200, /ready readiness 503 qaytaradi")
 
 
 async def _start_cmd(update: Update, context):
@@ -254,10 +359,10 @@ async def _on_chosen_inline(update: Update, context):
 async def _error_handler(update, context):
     err = context.error
     if isinstance(err, telegram.error.Conflict):
-        logger.critical("🚫 Telegram Conflict: shu token bilan boshqa instance ishlayapti: %s", err)
+        logger.critical("TELEGRAM_POLLING_CONFLICT: token boshqa instance'da ishlatilmoqda: %s", err)
         return
     if isinstance(err, (telegram.error.NetworkError, telegram.error.TimedOut)):
-        logger.warning("Tarmoq xatosi (vaqtinchalik): %s", err)
+        logger.warning("TELEGRAM_NETWORK_TRANSIENT: vaqtinchalik tarmoq xatosi: %s", err)
         return
     logger.error("Kutilmagan xato: %s", err, exc_info=err)
 
@@ -410,11 +515,15 @@ def main():
         print("❌ TELEGRAM_TOKEN o'rnatilmagan!")
         return
 
+    logger.info("PROCESS_BOOT: python=%s pid=%s render_service_id=%s instance_id=%s commit=%s",
+                os.sys.version.split()[0], os.getpid(), os.getenv("RENDER_SERVICE_ID", "unknown"),
+                os.getenv("RENDER_INSTANCE_ID", "unknown"), os.getenv("RENDER_GIT_COMMIT", "unknown"))
     print("🤖 Bot ishga tushmoqda...")
 
     # Render porti darhol ochiladi; bot tayyor bo'lguncha /health 503 qaytaradi.
     BOT_READY.clear()
     Thread(target=start_health_server, daemon=True, name="health-http-server").start()
+    Thread(target=_event_loop_watchdog_thread, daemon=True, name="event-loop-watchdog").start()
 
     CONCURRENT_UPDATES = 32
 
@@ -474,8 +583,8 @@ def main():
             )
     except telegram.error.Conflict as e:
         logger.critical(
-            "🚫 Telegram Conflict: shu token bilan ishlayotgan boshqa server/process bor "
-            "yoki webhook/polling aralashuvi. Tafsilot: %s", e
+            "TELEGRAM_POLLING_CONFLICT: shu token bilan boshqa instance/process ishlayapti "
+            "yoki webhook/polling aralashuvi. Sabab=%s", e
         )
         raise
 

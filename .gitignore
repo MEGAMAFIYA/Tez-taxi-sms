@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 app_data.json
 logs/
+runtime_diagnostics.log*
