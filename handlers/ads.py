@@ -63,6 +63,8 @@ _PERMANENT_ERRORS = {
     "ChatAdminRequiredError", "UserNotParticipantError", "ChannelBannedError", "ChatRestrictedError",
     "PeerIdInvalidError", "BotInlineDisabledError", "AuthKeyUnregisteredError", "SessionRevokedError",
     "SessionExpiredError", "UserDeactivatedError", "UserDeactivatedBanError", "ChatIdInvalidError",
+    "ChannelsTooMuchError", "InviteHashExpiredError", "InviteHashInvalidError", "InviteRequestSentError",
+    "UsernameNotOccupiedError", "UsernameInvalidError",
 }
 _WAIT_ERRORS = {"FloodWaitError", "SlowModeWaitError"}
 
@@ -163,6 +165,14 @@ def describe_error(exc: Exception) -> str:
         return "Akkauntning bu guruhga xabar yozish huquqi yo'q (yoki guruhdan cheklangan)."
     if name in ("ChannelPrivateError", "UserNotParticipantError", "PeerIdInvalidError", "ChatIdInvalidError"):
         return "Akkaunt bu guruhda a'zo emas yoki guruhga kira olmaydi."
+    if name == "ChannelsTooMuchError":
+        return "Akkaunt juda ko'p guruh/kanalga a'zo (limit) — yangi guruhga qo'shila olmadi. Keraksiz guruhlardan chiqing."
+    if name in ("InviteHashExpiredError", "InviteHashInvalidError"):
+        return "Taklif havolasi eskirgan yoki noto'g'ri. Yangi havola yuboring."
+    if name == "InviteRequestSentError":
+        return "Guruhga qo'shilish so'rovi yuborildi — guruh admini tasdiqlashi kerak. Tasdiqlangach qayta urinib ko'ring."
+    if name in ("UsernameNotOccupiedError", "UsernameInvalidError"):
+        return "Bunday @username topilmadi."
     if name == "ChatAdminRequiredError":
         return "Bu yerga yozish uchun akkaunt administrator bo'lishi kerak (kanal bo'lishi mumkin)."
     if name == "BotInlineDisabledError":
@@ -405,13 +415,35 @@ def apply_edit(application, ad_id: str, **fields) -> dict | None:
 # Guruhni tekshirish
 # ============================================================
 
+_LINK_RE = re.compile(r"^(?:https?://)?(?:t|telegram)\.me/(.+?)/?$", re.I)
+_INVITE_RE = re.compile(r"^(?:\+|joinchat/)([A-Za-z0-9_-]{8,})$")
+_USERNAME_RE = re.compile(r"^@?([A-Za-z][A-Za-z0-9_]{3,31})(?:/\d+)*$")
+
+
+def is_invite_ref(ref) -> bool:
+    return isinstance(ref, str) and ref.startswith("+")
+
+
 def parse_chat_ref(raw: str):
-    """'-1001234567890' -> int, '@guruh' -> '@guruh', aks holda None."""
+    """'-1001234567890' -> int, '@guruh' / 't.me/guruh' -> '@guruh',
+    't.me/+HASH' / 't.me/joinchat/HASH' / 'tg://join?invite=HASH' -> '+HASH', aks holda None."""
     raw = (raw or "").strip()
     if re.fullmatch(r"-?\d{5,20}", raw):
         return int(raw)
     if re.fullmatch(r"@[A-Za-z][A-Za-z0-9_]{3,31}", raw):
         return raw
+    m = re.match(r"^tg://join\?invite=([A-Za-z0-9_-]{8,})$", raw, re.I)
+    if m:
+        return "+" + m.group(1)
+    m = _LINK_RE.match(raw)
+    if m:
+        tail = m.group(1).split("?")[0]
+        inv = _INVITE_RE.match(tail)
+        if inv:
+            return "+" + inv.group(1)
+        um = _USERNAME_RE.match(tail)
+        if um and not tail.startswith("+"):
+            return "@" + um.group(1)
     return None
 
 
@@ -455,10 +487,12 @@ async def _account_client(account_idx: int | None = None):
     return client
 
 
-async def _resolve_entity(client, ref):
-    """Akkaunt ko'ra oladigan guruhni topadi. StringSession entity keshini saqlamaydi,
-    shuning uchun topilmasa dialoglar bir marta yuklanib, qayta uriniladi."""
+async def _find_entity(client, ref):
+    """Akkaunt HOZIR ko'ra oladigan guruhni topadi; topilmasa None. StringSession entity keshini
+    saqlamaydi, shuning uchun topilmasa dialoglar bir marta yuklanib, qayta uriniladi."""
     import time
+    if is_invite_ref(ref):
+        return None  # taklif havolasi — faqat qo'shilish orqali ochiladi
     warmed = False
     for candidate in _candidates(ref):
         for attempt in (0, 1):
@@ -480,9 +514,141 @@ async def _resolve_entity(client, ref):
             except Exception as exc:
                 logger.info("📢 get_entity(%r) xato: %s: %s", candidate, type(exc).__name__, exc)
                 break
+    return None
+
+
+# ------------------------------------------------------------
+# Guruhga avtomatik qo'shilish
+#
+# Akkaunt guruhda a'zo bo'lmasa, reklama/kontakt amallari to'xtab qolmasin:
+#   1) @username (yoki t.me/username)      -> akkaunt ommaviy guruhga o'zi qo'shiladi;
+#   2) taklif havolasi (t.me/+HASH)        -> akkaunt havola orqali qo'shiladi;
+#   3) raqamli ID                          -> BOT guruhdan username yoki yangi taklif havolasi
+#      oladi (bot guruhda admin bo'lib, "foydalanuvchilarni taklif qilish" huquqi bo'lsa),
+#      akkaunt shu orqali qo'shiladi.
+# ------------------------------------------------------------
+
+_bot = None  # python-telegram-bot Bot (bot.py > _post_init > set_bot)
+
+
+def set_bot(bot) -> None:
+    global _bot
+    _bot = bot
+
+
+def _join_channel_request(input_entity):
+    from telethon.tl.functions.channels import JoinChannelRequest
+    return JoinChannelRequest(input_entity)
+
+
+def _import_invite_request(invite_hash: str):
+    from telethon.tl.functions.messages import ImportChatInviteRequest
+    return ImportChatInviteRequest(invite_hash)
+
+
+def _check_invite_request(invite_hash: str):
+    from telethon.tl.functions.messages import CheckChatInviteRequest
+    return CheckChatInviteRequest(invite_hash)
+
+
+def _first_chat(result):
+    for chat in (getattr(result, "chats", None) or []):
+        if type(chat).__name__ in ("Channel", "Chat"):
+            return chat
+    return None
+
+
+async def _join_public(client, username: str):
+    username = username.lstrip("@")
+    input_entity = await client.get_input_entity(username)
+    result = await client(_join_channel_request(input_entity))
+    logger.info("AD_AUTO_JOIN ok via=username target=@%s", username)
+    return _first_chat(result) or await client.get_entity(username)
+
+
+async def _join_invite(client, invite_hash: str):
+    invite_hash = invite_hash.lstrip("+")
+    try:
+        result = await client(_import_invite_request(invite_hash))
+    except Exception as exc:
+        if type(exc).__name__ != "UserAlreadyParticipantError":
+            raise
+        info = await client(_check_invite_request(invite_hash))  # allaqachon a'zo — guruhni havoladan olamiz
+        chat = getattr(info, "chat", None)
+        if chat is None:
+            raise
+        return chat
+    logger.info("AD_AUTO_JOIN ok via=invite")
+    chat = _first_chat(result)
+    if chat is None:
+        raise AdAccountError("Guruhga qo'shilindi, lekin guruh ma'lumotini olib bo'lmadi. Qayta urinib ko'ring.")
+    return chat
+
+
+async def _bot_join_target(chat_id: int):
+    """Raqamli ID uchun BOT tomonidan: ('username', 'name') yoki ('invite', 'HASH'); topilmasa None."""
+    if _bot is None:
+        return None
+    for candidate in _candidates(chat_id):
+        if isinstance(candidate, int) and candidate >= 0:
+            continue
+        try:
+            chat = await _bot.get_chat(candidate)
+        except Exception as exc:
+            logger.info("AD_AUTO_JOIN bot.get_chat(%s) xato: %s: %s", candidate, type(exc).__name__, exc)
+            continue
+        username = getattr(chat, "username", None)
+        if username:
+            return ("username", username)
+        link = None
+        try:
+            created = await _bot.create_chat_invite_link(candidate, name="Tez Taxi akkaunt")
+            link = getattr(created, "invite_link", None)
+        except Exception as exc:
+            logger.info("AD_AUTO_JOIN bot taklif havolasi yarata olmadi (%s): %s: %s",
+                        candidate, type(exc).__name__, exc)
+            link = getattr(chat, "invite_link", None)
+        link_m = _LINK_RE.match(link or "")
+        inv = _INVITE_RE.match(link_m.group(1)) if link_m else None
+        if inv:
+            return ("invite", inv.group(1))
+    return None
+
+
+async def _auto_join(client, ref, known=None):
+    """Akkauntni guruhga qo'shadi va guruh entity'sini qaytaradi; imkoni bo'lmasa None.
+    known — akkaunt ko'rgan, lekin a'zo bo'lmagan guruh (ma'lum bo'lsa, username'i ishlatiladi)."""
+    if known is not None and getattr(known, "username", None):
+        return await _join_public(client, known.username)
+    if is_invite_ref(ref):
+        return await _join_invite(client, ref)
+    if isinstance(ref, str):
+        return await _join_public(client, ref)
+    target = await _bot_join_target(int(ref))
+    if not target:
+        return None
+    kind, value = target
+    return await (_join_public(client, value) if kind == "username" else _join_invite(client, value))
+
+
+async def _resolve_entity(client, ref):
+    """Akkaunt ko'ra oladigan guruhni topadi. Akkaunt guruhda a'zo bo'lmasa — avtomatik qo'shiladi
+    (_auto_join). Qo'shilib bo'lmasa AdAccountError ko'tariladi."""
+    entity = await _find_entity(client, ref)
+    # @username orqali topilgan guruh akkaunt a'zo bo'lmasa ham "topilgan" bo'ladi — `left` shuni bildiradi.
+    if entity is not None and getattr(entity, "left", False) is not True:
+        return entity
+    logger.info("AD_AUTO_JOIN try ref=%r", ref)
+    joined = await _auto_join(client, ref, entity)
+    if joined is not None:
+        return joined
+    if entity is not None:
+        return entity  # qo'shilib bo'lmadi — yuborishda aniq xato chiqadi
     raise AdAccountError(
-        "Akkaunt bu guruhni topa olmadi. ID to'g'ri ekanini va akkaunt shu guruhda a'zo "
-        "ekanini tekshiring (guruh ID lari odatda -100 bilan boshlanadi)."
+        "Akkaunt bu guruhni topa olmadi va avtomatik qo'shila olmadi. Guruhning @username "
+        "yoki taklif havolasini (t.me/+...) yuboring, yoki botni guruhga admin qiling "
+        "(\"foydalanuvchilarni taklif qilish\" huquqi bilan) — shunda akkaunt o'zi qo'shiladi. "
+        "Guruh ID lari odatda -100 bilan boshlanadi."
     )
 
 
@@ -491,8 +657,8 @@ async def check_group(raw: str, account_idx: int | None = None):
     ref = parse_chat_ref(raw)
     if ref is None:
         return None, (
-            "Guruh ID noto'g'ri. Raqam (masalan <code>-1001234567890</code>) "
-            "yoki <code>@username</code> yuboring."
+            "Guruh ID noto'g'ri. Raqam (masalan <code>-1001234567890</code>), "
+            "<code>@username</code> yoki taklif havolasi (<code>t.me/+...</code>) yuboring."
         )
     try:
         client = await (_account_client() if account_idx is None or int(account_idx) == 1

@@ -80,6 +80,28 @@ class FakeClient:
         return [] if self.inline_empty else [FakeResult(self)]
 
 
+class JoinClient(FakeClient):
+    """Guruhga a'zo emas: dastlab entity topilmaydi (yoki left=True); qo'shilgach topiladi."""
+
+    def __init__(self, entities=None, **kw):
+        super().__init__(entities, **kw)
+        self.requests = []
+        self.joined_chat = None
+
+    async def get_input_entity(self, ref):
+        return ("input", ref)
+
+    async def __call__(self, request):
+        self.requests.append(request)
+        if request[0] == "check" :
+            return types.SimpleNamespace(chat=Channel(77, "Already"))
+        if self.join_error:
+            raise self.join_error
+        return types.SimpleNamespace(chats=[self.joined_chat])
+
+    join_error = None
+
+
 class FakeBot:
     def __init__(self):
         self.sent = []
@@ -671,3 +693,113 @@ class CancelRegistryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cancel_registry.cancel_user_jobs(5, 5), 0)
         cancel_registry.untrack(5, 5, asyncio.current_task())
 
+
+
+class AutoJoin(AdsBase):
+    def setUp(self):
+        super().setUp()
+        self._p = [
+            patch.object(ads, "_join_channel_request", lambda e: ("join", e)),
+            patch.object(ads, "_import_invite_request", lambda h: ("import", h)),
+            patch.object(ads, "_check_invite_request", lambda h: ("check", h)),
+        ]
+        for p in self._p:
+            p.start()
+        ads._bot = None
+
+    def tearDown(self):
+        for p in self._p:
+            p.stop()
+        ads._bot = None
+        super().tearDown()
+
+    def test_parse_links(self):
+        self.assertEqual(ads.parse_chat_ref("https://t.me/my_group"), "@my_group")
+        self.assertEqual(ads.parse_chat_ref("t.me/my_group/123"), "@my_group")
+        self.assertEqual(ads.parse_chat_ref("https://t.me/+AbCdEfGh12345"), "+AbCdEfGh12345")
+        self.assertEqual(ads.parse_chat_ref("t.me/joinchat/AbCdEfGh12345"), "+AbCdEfGh12345")
+        self.assertEqual(ads.parse_chat_ref("tg://join?invite=AbCdEfGh12345"), "+AbCdEfGh12345")
+        self.assertIsNone(ads.parse_chat_ref("t.me/ab"))
+
+    async def test_public_group_left_account_joins(self):
+        self.client = JoinClient({"@my_group": types.SimpleNamespace(id=42, title="G", username="my_group", left=True)})
+        self.client.joined_chat = Channel(42, "G", "my_group")
+        type(self.client.joined_chat).__name__  # Channel
+        chat, err = await ads.check_group("@my_group")
+        self.assertIsNone(err)
+        self.assertEqual(self.client.requests, [("join", ("input", "my_group"))])
+        self.assertEqual(chat.id, -10042)
+
+    async def test_member_group_is_not_joined_again(self):
+        self.client = JoinClient({"@my_group": Channel(42, "G", "my_group")})
+        chat, err = await ads.check_group("@my_group")
+        self.assertIsNone(err)
+        self.assertEqual(self.client.requests, [])
+
+    async def test_invite_link_joins(self):
+        self.client = JoinClient({})
+        self.client.joined_chat = Channel(55, "Private")
+        chat, err = await ads.check_group("https://t.me/+AbCdEfGh12345")
+        self.assertIsNone(err)
+        self.assertEqual(self.client.requests, [("import", "AbCdEfGh12345")])
+        self.assertEqual((chat.id, chat.title), (-10055, "Private"))
+
+    async def test_invite_already_participant_uses_check(self):
+        class UserAlreadyParticipantError(Exception):
+            pass
+        self.client = JoinClient({})
+        self.client.join_error = UserAlreadyParticipantError()
+        chat, err = await ads.check_group("t.me/+AbCdEfGh12345")
+        self.assertIsNone(err)
+        self.assertEqual(chat.id, -10077)
+
+    async def test_numeric_id_bot_gives_invite_link(self):
+        class Bot:
+            calls = []
+            async def get_chat(self, cid):
+                if cid != -1001234567890:
+                    raise ValueError("no")
+                return types.SimpleNamespace(username=None, invite_link=None)
+            async def create_chat_invite_link(self, cid, name=None):
+                return types.SimpleNamespace(invite_link="https://t.me/+ZzYyXxWw9999")
+        ads.set_bot(Bot())
+        self.client = JoinClient({})
+        self.client.joined_chat = Channel(1234567890, "Private")
+        chat, err = await ads.check_group("-1001234567890")
+        self.assertIsNone(err)
+        self.assertEqual(self.client.requests, [("import", "ZzYyXxWw9999")])
+        self.assertEqual(chat.id, -1001234567890)
+
+    async def test_numeric_id_bot_public_username(self):
+        class Bot:
+            async def get_chat(self, cid):
+                return types.SimpleNamespace(username="pub_group", invite_link=None)
+        ads.set_bot(Bot())
+        self.client = JoinClient({})
+        self.client.joined_chat = Channel(9, "Pub", "pub_group")
+        chat, err = await ads.check_group("-1001234567890")
+        self.assertIsNone(err)
+        self.assertEqual(self.client.requests, [("join", ("input", "pub_group"))])
+
+    async def test_numeric_id_without_bot_access_fails_clearly(self):
+        self.client = JoinClient({})
+        chat, err = await ads.check_group("-1001234567890")
+        self.assertIsNone(chat)
+        self.assertIn("avtomatik qo'shila olmadi", err)
+
+    async def test_join_error_is_reported(self):
+        class InviteHashExpiredError(Exception):
+            pass
+        self.client = JoinClient({})
+        self.client.join_error = InviteHashExpiredError()
+        chat, err = await ads.check_group("t.me/+AbCdEfGh12345")
+        self.assertIsNone(chat)
+        self.assertIn("eskirgan", err)
+
+    async def test_send_ad_joins_when_account_not_member(self):
+        self.client = JoinClient({-1001: types.SimpleNamespace(id=1, title="G", username="my_group", left=True)})
+        self.client.joined_chat = Channel(1, "G", "my_group")
+        ad = storage.add_ad(-1001, "G", "salom", 3, 1)
+        await ads.send_ad(ad, self.app())
+        self.assertEqual(self.client.requests, [("join", ("input", "my_group"))])
+        self.assertEqual(len(self.client.queries), 1)

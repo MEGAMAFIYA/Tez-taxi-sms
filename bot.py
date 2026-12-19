@@ -270,6 +270,9 @@ async def _post_init(application):
     except Exception as e:
         logger.error("☁️ Deploy kuzatuvini tiklashda xato: %s", e, exc_info=True)
 
+    # Akkaunt guruhda bo'lmasa, bot orqali taklif havolasi olib avtomatik qo'shilishi uchun.
+    ads.set_bot(application.bot)
+
     # 📢 Saqlangan reklamalarni qayta rejalashtirish.
     try:
         ads.reschedule_all(application)
