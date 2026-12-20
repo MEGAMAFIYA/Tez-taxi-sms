@@ -803,3 +803,32 @@ class AutoJoin(AdsBase):
         await ads.send_ad(ad, self.app())
         self.assertEqual(self.client.requests, [("join", ("input", "my_group"))])
         self.assertEqual(len(self.client.queries), 1)
+
+    async def test_numeric_id_joins_via_link_from_other_accounts(self):
+        from handlers import groups
+
+        async def find_group(ref):
+            return {"link": "https://t.me/+OtherAcc12345", "link_by": "2-akkaunt", "accounts": []}
+        self.client = JoinClient({})
+        self.client.joined_chat = Channel(1234567890, "Private")
+        with patch.object(groups, "find_group", find_group):
+            chat, err = await ads.check_group("-1001234567890")
+        self.assertIsNone(err)
+        self.assertEqual(self.client.requests, [("import", "OtherAcc12345")])
+        self.assertEqual(chat.id, -1001234567890)
+
+    async def test_link_found_but_join_fails_shows_link(self):
+        from handlers import groups
+
+        class ChannelsTooMuchError(Exception):
+            pass
+
+        async def find_group(ref):
+            return {"link": "https://t.me/+OtherAcc12345", "link_by": "2-akkaunt", "accounts": []}
+        self.client = JoinClient({})
+        self.client.join_error = ChannelsTooMuchError()
+        with patch.object(groups, "find_group", find_group):
+            chat, err = await ads.check_group("-1001234567890")
+        self.assertIsNone(chat)
+        self.assertIn("https://t.me/+OtherAcc12345", err)
+        self.assertIn("limit", err)

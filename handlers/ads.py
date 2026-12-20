@@ -615,7 +615,30 @@ async def _bot_join_target(chat_id: int):
     return None
 
 
-async def _auto_join(client, ref, known=None):
+async def _join_from_link(client, link: str):
+    """t.me/username yoki t.me/+HASH havolasi orqali qo'shiladi."""
+    ref = parse_chat_ref(link)
+    if ref is None:
+        return None
+    return await (_join_invite(client, ref) if is_invite_ref(ref) else _join_public(client, ref))
+
+
+async def _link_from_other_accounts(ref, hint: dict | None):
+    """Barcha akkauntlar (va bot) orasidan shu guruhni qidirib, qo'shilish havolasini topadi
+    (handlers/groups.py > find_group — «🔎 Guruh qidirish» bilan bir xil funksiya)."""
+    try:
+        from handlers import groups
+        result = await groups.find_group(ref)
+    except Exception as exc:
+        logger.info("AD_AUTO_JOIN akkauntlardan qidirish xato: %s: %s", type(exc).__name__, exc)
+        return None
+    link = result.get("link")
+    if hint is not None and link:
+        hint["link"], hint["link_by"] = link, result.get("link_by")
+    return link
+
+
+async def _auto_join(client, ref, known=None, hint: dict | None = None):
     """Akkauntni guruhga qo'shadi va guruh entity'sini qaytaradi; imkoni bo'lmasa None.
     known — akkaunt ko'rgan, lekin a'zo bo'lmagan guruh (ma'lum bo'lsa, username'i ishlatiladi)."""
     if known is not None and getattr(known, "username", None):
@@ -626,7 +649,17 @@ async def _auto_join(client, ref, known=None):
         return await _join_public(client, ref)
     target = await _bot_join_target(int(ref))
     if not target:
-        return None
+        # Bot guruhda emas — boshqa akkauntlardan qidirib, ulardan havola olamiz.
+        link = await _link_from_other_accounts(int(ref), hint)
+        if not link:
+            return None
+        try:
+            return await _join_from_link(client, link)
+        except Exception as exc:
+            if hint is not None:
+                hint["join_error"] = describe_error(exc)
+            logger.info("AD_AUTO_JOIN havola orqali qo'shilmadi: %s: %s", type(exc).__name__, exc)
+            return None
     kind, value = target
     return await (_join_public(client, value) if kind == "username" else _join_invite(client, value))
 
@@ -639,11 +672,18 @@ async def _resolve_entity(client, ref):
     if entity is not None and getattr(entity, "left", False) is not True:
         return entity
     logger.info("AD_AUTO_JOIN try ref=%r", ref)
-    joined = await _auto_join(client, ref, entity)
+    hint: dict = {}
+    joined = await _auto_join(client, ref, entity, hint)
     if joined is not None:
         return joined
     if entity is not None:
         return entity  # qo'shilib bo'lmadi — yuborishda aniq xato chiqadi
+    if hint.get("link"):
+        why = f" ({hint['join_error']})" if hint.get("join_error") else ""
+        raise AdAccountError(
+            f"Akkaunt bu guruhga avtomatik qo'shila olmadi{why}. Guruh boshqa akkaunt/bot orqali topildi — "
+            f"qo'shilish havolasi: {hint['link']} (akkaunt shu havola orqali qo'shilgach, qayta urinib ko'ring)."
+        )
     raise AdAccountError(
         "Akkaunt bu guruhni topa olmadi va avtomatik qo'shila olmadi. Guruhning @username "
         "yoki taklif havolasini (t.me/+...) yuboring, yoki botni guruhga admin qiling "
