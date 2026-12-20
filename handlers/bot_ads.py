@@ -74,13 +74,14 @@ def subscriber_ads() -> dict[int, list[dict]]:
 
 
 def build_targets(per_owner: dict[int, list[dict]]) -> list[dict]:
-    """Yuboriladigan guruhlar (pauzadagi reklamalar o'tkazib yuboriladi; bir akkaunt+guruh bir marta)."""
+    """Yuboriladigan guruhlar: obunachilarning BARCHA reklamalari (pauzadagilar ham); bir akkaunt+guruh
+    bir marta. Reklamaning o'zi o'zgarmaydi — pauzadagi reklama pauzada qoladi, faqat BOT reklamasi yuboriladi."""
     targets, seen = [], set()
     for uid, ad_list in per_owner.items():
         client_idx = int(config.SUBSCRIBER_ACCOUNTS[uid]["client_idx"])
         for ad in ad_list:
             key = (client_idx, int(ad["chat_id"]))
-            if ad.get("paused") or key in seen:
+            if key in seen:
                 continue
             seen.add(key)
             targets.append({"owner": uid, "account_idx": client_idx, "chat_id": int(ad["chat_id"]),
@@ -132,9 +133,7 @@ def _group_line(n: int, ad: dict, info: dict | None) -> str:
     name = f"@{info['username']}" if info.get("username") else (info.get("title") or ad.get("chat_title") or "—")
     if info.get("username") and (info.get("title") or ad.get("chat_title")):
         name += f" ({info.get('title') or ad.get('chat_title')})"
-    if ad.get("paused"):
-        status = "⏸ reklama pauzada — o'tkazib yuboriladi"
-    elif info.get("error"):
+    if info.get("error"):
         status = f"⚠️ tekshirib bo'lmadi: {info['error']}"
     elif info.get("member") is False:
         status = "➖ akkaunt a'zo emas (yuborishda avtomatik qo'shilishga urinadi)"
@@ -144,6 +143,8 @@ def _group_line(n: int, ad: dict, info: dict | None) -> str:
         status = "🚫 guruhga admin huquqi yo'q"
     else:
         status = "❔ admin huquqi noma'lum"
+    if ad.get("paused"):
+        status += "\n    ⏸ o'z reklamasi pauzada (o'z holicha qoladi)"
     return f"{n}) Guruh <b>{_esc(name)}</b> <code>{ad['chat_id']}</code>\n    {status}"
 
 
@@ -387,7 +388,7 @@ async def _preview(context, edit_fn, base: dict):
     context.user_data["dev_action"] = pending
     report = groups_report(per_owner, info)
     if not targets:
-        report += "\n\n⚠️ <b>Yuboriladigan guruh yo'q</b> — obunachilar hali reklama qo'shmagan (yoki hammasi pauzada)."
+        report += "\n\n⚠️ <b>Yuboriladigan guruh yo'q</b> — obunachilar hali reklama qo'shmagan."
     await edit_fn(confirm_text(pending, report), confirm_keyboard(bool(targets)))
 
 

@@ -91,7 +91,7 @@ class Base(unittest.TestCase):
 
 
 class Targets(Base):
-    def test_only_subscriber_ads_paused_skipped_deduped(self):
+    def test_only_subscriber_ads_paused_included_deduped(self):
         self.add(111, -1001, "A")
         self.add(111, -1001, "A dup")
         self.add(111, -1002, "B", paused=True)
@@ -101,7 +101,10 @@ class Targets(Base):
         self.assertEqual(sorted(per), [111, 222])
         t = bot_ads.build_targets(per)
         self.assertEqual([(x["owner"], x["account_idx"], x["chat_id"]) for x in t],
-                         [(111, 1001, -1001), (222, 1002, -1003)])
+                         [(111, 1001, -1001), (111, 1001, -1002), (222, 1002, -1003)])
+        # reklamaning o'zi tegilmaydi: pauzada qoladi
+        self.assertTrue(any(a["paused"] for a in storage.get_ads()))
+        self.assertIn("o'z holicha qoladi", bot_ads.groups_report(per, {}))
 
     def test_report_shows_admin_rights_per_subscriber(self):
         a1 = self.add(111, -1001, "A")
