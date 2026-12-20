@@ -34,7 +34,8 @@ from handlers import ads
 logger = logging.getLogger(__name__)
 
 ACTIONS = {"grp", "grpcol", "grpadd", "grpmov", "grpok", "grpstop", "grpset", "grpbatch", "grpdelay",
-           "grpres", "grpdrop", "grpacc", "grpaccsel", "grpaccprim", "grpacctog"}
+           "grpres", "grpdrop", "grpacc", "grpaccsel", "grpaccprim", "grpacctog", "grpfind"}
+FIND_TIMEOUT_SEC = 30          # bitta akkauntda guruh qidirish uchun maksimal vaqt
 KINDS = ("collect", "add", "transfer")
 CHECKPOINT_EVERY_SEC = 3.0     # holatni saqlash oralig'i (davom ettirish uchun)
 
@@ -114,7 +115,8 @@ def menu_text() -> str:
         "👥 <b>Guruh</b>\n",
         "📥 <b>Kontakt yig'ish</b> — guruh a'zolarini akkaunt kontaktlariga o'z ismi bilan saqlaydi.",
         "📤 <b>Kontakt qo'shish</b> — akkauntdagi barcha kontaktlarni guruhga qo'shadi.",
-        "🔁 <b>Kontakt ko'chirish</b> — bir guruh a'zolarini boshqa guruhga qo'shadi.\n",
+        "🔁 <b>Kontakt ko'chirish</b> — bir guruh a'zolarini boshqa guruhga qo'shadi.",
+        "🔎 <b>Guruh qidirish</b> — ID bo'yicha barcha akkauntlardan guruhni qidirib, qo'shilish havolasini beradi.\n",
         "<i>Hammasi akkaunt (TG_SESSION) nomidan bajariladi; akkaunt guruhlarda a'zo bo'lishi kerak. "
         "To'xtab qolgan ish saqlanadi va «▶️ Davom etish» bilan qolgan joydan davom etadi.</i>",
     ]
@@ -156,7 +158,10 @@ def menu_keyboard() -> InlineKeyboardMarkup:
             InlineKeyboardButton("📥 Kontakt yig'ish", callback_data="dev:grpcol"),
             InlineKeyboardButton("📤 Kontakt qo'shish", callback_data="dev:grpadd"),
         ])
-        rows.append([InlineKeyboardButton("🔁 Kontakt ko'chirish", callback_data="dev:grpmov")])
+        rows.append([
+            InlineKeyboardButton("🔁 Kontakt ko'chirish", callback_data="dev:grpmov"),
+            InlineKeyboardButton("🔎 Guruh qidirish", callback_data="dev:grpfind"),
+        ])
         for kind, rec in _saved_jobs():
             total = f"/{rec['total']}" if rec.get("total") else ""
             label = f"▶️ Davom etish: {_kind_short(kind)} ({_processed(rec)}{total})"
@@ -1033,6 +1038,144 @@ async def _group_info(chat_id: int, kind: str):
         return None
 
 
+
+# ============================================================
+# 🔎 Guruh qidirish: ID -> barcha akkauntlardan qidirib, qo'shilish havolasi
+# ============================================================
+
+def _find_prompt_text() -> str:
+    return (
+        "🔎 <b>Guruh qidirish</b>\n\n"
+        "Guruhning ID sini yuboring — botdagi BARCHA akkauntlar shu guruhni qidiradi va "
+        "a'zo bo'lgani qo'shilish havolasini beradi.\n"
+        "Masalan: <code>-1001234567890</code>"
+    )
+
+
+def _export_invite_request(entity):
+    from telethon.tl.functions.messages import ExportChatInviteRequest
+    return ExportChatInviteRequest(entity)
+
+
+def _full_chat_request(entity):
+    if _is_channel(entity):
+        from telethon.tl.functions.channels import GetFullChannelRequest
+        return GetFullChannelRequest(entity)
+    from telethon.tl.functions.messages import GetFullChatRequest
+    return GetFullChatRequest(entity.id)
+
+
+async def _invite_link_of(client, entity) -> str | None:
+    """Guruh uchun qo'shilish havolasi: ommaviy bo'lsa t.me/username, aks holda taklif havolasi
+    (admin bo'lsa yangi yaratiladi, bo'lmasa guruhda mavjud havola olinadi)."""
+    username = getattr(entity, "username", None)
+    if username:
+        return f"https://t.me/{username}"
+    try:
+        invite = await client(_export_invite_request(entity))
+        link = getattr(invite, "link", None)
+        if link:
+            return link
+    except Exception as exc:
+        logger.info("🔎 Taklif havolasi yaratilmadi: %s: %s", type(exc).__name__, exc)
+    try:
+        full = await client(_full_chat_request(entity))
+        link = getattr(getattr(getattr(full, "full_chat", None), "exported_invite", None), "link", None)
+        if link:
+            return link
+    except Exception as exc:
+        logger.info("🔎 Mavjud taklif havolasi olinmadi: %s: %s", type(exc).__name__, exc)
+    return None
+
+
+async def _find_on_account(idx: int, ref) -> dict:
+    """Bitta akkaunt: guruhda a'zomi va havola bera oladimi. Hech qachon exception ko'tarmaydi."""
+    res = {"idx": idx, "label": telegram_mtproto.account_label(idx), "found": False,
+           "title": None, "link": None, "error": None}
+    try:
+        client = await asyncio.wait_for(telegram_mtproto.get_client(idx), FIND_TIMEOUT_SEC)
+        me = await asyncio.wait_for(client.get_me(), FIND_TIMEOUT_SEC)
+        res["label"] = telegram_mtproto.remember_account(idx, me)
+        entity = await asyncio.wait_for(ads._find_entity(client, ref), FIND_TIMEOUT_SEC)
+        if entity is None or type(entity).__name__ == "User" or getattr(entity, "left", False) is True:
+            return res
+        res["found"] = True
+        res["title"] = getattr(entity, "title", None) or None
+        res["link"] = await asyncio.wait_for(_invite_link_of(client, entity), FIND_TIMEOUT_SEC)
+    except Exception as exc:
+        res["error"] = _fatal_message(exc) if not isinstance(exc, asyncio.TimeoutError) else "vaqt tugadi"
+        logger.info("🔎 %s-akkaunt qidiruvi xato: %s: %s", idx, type(exc).__name__, exc)
+    return res
+
+
+async def _bot_link(chat_id: int) -> str | None:
+    """Bot guruhda bo'lsa — undan havola (username yoki yangi taklif havolasi)."""
+    try:
+        target = await ads._bot_join_target(chat_id)
+    except Exception as exc:
+        logger.info("🔎 Bot havola olmadi: %s: %s", type(exc).__name__, exc)
+        return None
+    if not target:
+        return None
+    kind, value = target
+    return f"https://t.me/{value}" if kind == "username" else f"https://t.me/+{value}"
+
+
+async def find_group(ref) -> dict:
+    """Barcha sozlangan akkauntlar (faolsizlari ham) parallel qidiradi; akkaunt topmasa botdan so'raydi.
+    Qaytaradi: {"title", "link", "link_by", "accounts": [...], "bot_link"}"""
+    idxs = telegram_mtproto.account_indices()
+    accounts = list(await asyncio.gather(*(_find_on_account(i, ref) for i in idxs)))
+    title = next((a["title"] for a in accounts if a["title"]), None)
+    link, link_by = None, None
+    for acc in accounts:  # ommaviy (t.me/username) havola afzal
+        if acc["link"] and (link is None or "/+" in link and "/+" not in acc["link"]):
+            link, link_by = acc["link"], acc["label"]
+    bot_link = None
+    if link is None and isinstance(ref, int):
+        bot_link = await _bot_link(ref)
+        if bot_link:
+            link, link_by = bot_link, "bot"
+    return {"title": title, "link": link, "link_by": link_by, "accounts": accounts, "bot_link": bot_link}
+
+
+def _find_result_text(raw_ref, result: dict) -> str:
+    accs = result["accounts"]
+    lines = [f"🔎 <b>Guruh qidirish</b>: <code>{_esc(raw_ref)}</code>"]
+    if result.get("title"):
+        lines.append(f"📍 <b>{_esc(result['title'])}</b>")
+    lines.append("")
+    if not accs:
+        lines.append("⚠️ Hech qanday akkaunt ulanmagan.")
+    for a in accs:
+        if a["error"]:
+            lines.append(f"⚠️ {_esc(a['label'])} — xato: {_esc(a['error'])}")
+        elif a["found"]:
+            tail = "havola bor" if a["link"] else "a'zo, lekin havola ololmadi (admin emas)"
+            lines.append(f"✅ {_esc(a['label'])} — a'zo, {tail}")
+        else:
+            lines.append(f"➖ {_esc(a['label'])} — a'zo emas")
+    lines.append("")
+    if result.get("link"):
+        lines.append(f"🔗 <b>Qo'shilish havolasi</b> ({_esc(result['link_by'])} orqali):\n{_esc(result['link'])}")
+    elif any(a["found"] for a in accs):
+        lines.append("⚠️ Akkaunt guruhda bor, lekin havola ololmadi: guruhda taklif havolasi yaratish huquqi yo'q. "
+                     "Guruh adminidan havola so'rang yoki akkauntga admin huquqi bering.")
+    else:
+        lines.append("❌ Hech bir akkaunt (va bot) bu guruhda topilmadi — ID bo'yicha qo'shilib bo'lmaydi. "
+                     "Guruhning @username yoki taklif havolasi kerak.")
+    return "\n".join(lines)
+
+
+def _find_result_keyboard(result: dict) -> InlineKeyboardMarkup:
+    rows = []
+    if result.get("link"):
+        rows.append([InlineKeyboardButton("🔗 Guruhga qo'shilish", url=result["link"])])
+    rows.append([InlineKeyboardButton("🔎 Yana qidirish", callback_data="dev:grpfind")])
+    rows.append([InlineKeyboardButton("⬅️ Orqaga", callback_data="dev:grp")])
+    return InlineKeyboardMarkup(rows)
+
+
 # ============================================================
 # /developer ga ulanish
 # ============================================================
@@ -1171,6 +1314,11 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
         await edit(query, _prompt_text(kind), reply_markup=_back(), parse_mode="HTML")
         return DEV_WAIT_TEXT
 
+    if action == "grpfind":
+        context.user_data["dev_action"] = {"type": "grp_find"}
+        await edit(query, _find_prompt_text(), reply_markup=_back(), parse_mode="HTML")
+        return DEV_WAIT_TEXT
+
     if action == "grpmov":
         if _job is not None:
             await edit(query, menu_text(), reply_markup=menu_keyboard(), parse_mode="HTML")
@@ -1250,6 +1398,20 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
     from handlers import developer as dev
     kind_type = action.get("type")
     raw = (update.message.text or "").strip()
+
+    if kind_type == "grp_find":
+        ref = ads.parse_chat_ref(raw)
+        if ref is None or ads.is_invite_ref(ref):
+            await dev._edit_menu(
+                context, f"⚠️ <code>{_esc(raw[:40])}</code>: guruh ID si (yoki @username) yuboring.\n\n"
+                + _find_prompt_text(), _back())
+            context.user_data["dev_action"] = action
+            return DEV_WAIT_TEXT
+        await dev._edit_menu(context, "🔎 Barcha akkauntlardan qidirilmoqda...", _back())
+        result = await find_group(ref)
+        context.user_data.pop("dev_action", None)
+        await dev._edit_menu(context, _find_result_text(raw[:40], result), _find_result_keyboard(result))
+        return DEV_MENU
 
     if kind_type in ("grp_collect", "grp_add"):
         kind = "collect" if kind_type == "grp_collect" else "add"
