@@ -35,6 +35,7 @@ _DEFAULT_DATA = {
     "group_jobs": {},  # {"collect"|"add"|"transfer": {...}} — 👥 Guruh: to'xtab qolgan ishlar
     "group_settings": {},  # {"add_batch": int, "add_delay": int, "tg_primary": ..., "tg_disabled": [...]}
     "ads": {},         # {"<ad_id>": {...}} — 📢 guruh reklamalari
+    "bot_ad": {},      # 🤖 BOT reklamasi: bitta faol kampaniya (bo'sh bo'lsa — yo'q)
     "render_pending_deploys": [],  # deploy ID va servis — tugagach admin xabari uchun
 }
 
@@ -187,6 +188,45 @@ def remove_ad(ad_id: str) -> bool:
     if removed:
         logger.info(f"📢 Reklama o'chirildi: id={ad_id}.")
     return removed
+
+
+# ============================================================
+# 🤖 BOT reklamasi (/developer > 🤖 BOT reklamasi) — bitta faol kampaniya
+# ============================================================
+
+def get_bot_ad() -> dict | None:
+    with _lock:
+        rec = _data.get("bot_ad") or {}
+        return json.loads(json.dumps(rec)) if rec.get("id") else None
+
+
+def set_bot_ad(record: dict) -> dict:
+    rec = dict(record)
+    rec.setdefault("id", uuid.uuid4().hex[:10])
+    rec.setdefault("created_ts", time.time())
+    with _lock:
+        _data["bot_ad"] = rec
+        _save()
+    return json.loads(json.dumps(rec))
+
+
+def update_bot_ad(**fields) -> dict | None:
+    with _lock:
+        rec = _data.get("bot_ad") or {}
+        if not rec.get("id"):
+            return None
+        rec.update(fields)
+        _save()
+        return json.loads(json.dumps(rec))
+
+
+def clear_bot_ad() -> bool:
+    with _lock:
+        had = bool((_data.get("bot_ad") or {}).get("id"))
+        _data["bot_ad"] = {}
+        if had:
+            _save()
+        return had
 
 
 # ============================================================

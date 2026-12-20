@@ -4,6 +4,7 @@
 Qisqartirilgan (lite) versiya — faqat 3 bo'lim qoldirilgan:
 
   📢 Reklama   — handlers/ads.py     (guruhlarga takroriy reklama)
+  🤖 BOT reklamasi — handlers/bot_ads.py (obunachilar guruhlariga, har biri o'z akkauntidan)
   👥 Guruh     — handlers/groups.py  (kontakt yig'ish / qo'shish / ko'chirish, ko'p akkaunt)
   ☁️ RENDER    — Render API paneli: servislar, deploy, loglar, ENV
 
@@ -217,6 +218,7 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 Reklama", callback_data="dev:ads"),
          InlineKeyboardButton("👥 Guruh", callback_data="dev:grp")],
+        [InlineKeyboardButton("🤖 BOT reklamasi", callback_data="dev:botads")],
         [InlineKeyboardButton("☁️ RENDER", callback_data="dev:render")],
         [InlineKeyboardButton("👤 OBUNA boshqaruvi", callback_data="dev:obuna")],
         [InlineKeyboardButton("❌ Yopish", callback_data="dev:close")],
@@ -766,7 +768,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Har qanday navigatsiya oldingi "kutilayotgan matn kiritish" holatini tozalaydi;
     # reklama/guruh tasdiqlash tugmalari esa holatni saqlab qoladi.
-    if action not in ("adsmin", "adssec", "adsok", "adsskipphoto", "grpok"):
+    if action not in ("adsmin", "adssec", "adsok", "adsskipphoto", "grpok",
+                      "botmin", "botsec", "botok"):
         context.user_data.pop("dev_action", None)
 
     # ---------- Asosiy menyu ----------
@@ -825,6 +828,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     from handlers import ads as ads_ui
     if action in ads_ui.ACTIONS:
         return await ads_ui.handle_dev_callback(action, parts, update, context, query, DEV_MENU, DEV_WAIT_TEXT)
+
+    # ---------- 🤖 BOT reklamasi ----------
+    from handlers import bot_ads as bot_ads_ui
+    if action in bot_ads_ui.ACTIONS:
+        return await bot_ads_ui.handle_dev_callback(action, parts, update, context, query, DEV_MENU, DEV_WAIT_TEXT)
 
     # ---------- 👥 Guruh (kontakt yig'ish / qo'shish) ----------
     from handlers import groups as groups_ui
@@ -1267,6 +1275,10 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if str(action_type).startswith("ads_"):
         from handlers import ads as ads_ui
         return await ads_ui.handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT)
+
+    if str(action_type).startswith("bot_"):
+        from handlers import bot_ads as bot_ads_ui
+        return await bot_ads_ui.handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT)
 
     if str(action_type).startswith("grp_"):
         from handlers import groups as groups_ui

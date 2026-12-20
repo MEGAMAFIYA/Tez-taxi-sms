@@ -43,7 +43,7 @@ import telegram_mtproto
 import storage
 import health_status
 from config import TELEGRAM_TOKEN
-from handlers import ads, developer, mention_dispatch
+from handlers import ads, bot_ads, developer, mention_dispatch
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -278,6 +278,12 @@ async def _post_init(application):
         ads.reschedule_all(application)
     except Exception as e:
         logger.error("📢 Reklamalarni qayta rejalashtirishda xato: %s: %s", type(e).__name__, e, exc_info=True)
+
+    # 🤖 BOT reklamasi kampaniyasini tiklash.
+    try:
+        bot_ads.reschedule(application)
+    except Exception as e:
+        logger.error("🤖 BOT reklamasini qayta rejalashtirishda xato: %s: %s", type(e).__name__, e, exc_info=True)
 
     # post_init polling start'dan oldin chaqiriladi. Readiness'ni watchdog
     # updater.running=True bo'lganidan keyingina yoqadi.

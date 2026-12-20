@@ -52,6 +52,7 @@ MAX_TEXT_LEN = 4096          # Telegram bitta xabar chegarasi
 MAX_FAILURES = 5             # ketma-ket shuncha xatodan keyin reklama to'xtatiladi
 RESTART_FIRST_DELAY_SEC = 60  # qayta ishga tushgandan keyin birinchi yuborishgacha (maks.)
 BUTTON_LABEL = "🚕 TEZ TAXI"
+BOT_AD_PREFIX = "bot_"        # 🤖 BOT reklamasi inline kaliti: "ad:bot_<id>"
 
 ACTIONS = {"ads", "adsadd", "adsview", "adsdel", "adsdelyes", "adsmin", "adssec", "adsok",
            "adsedit", "adseditf", "adseditmin", "adseditsec", "adspause", "adsplay", "adsskipphoto"}
@@ -749,29 +750,36 @@ async def send_ad(ad: dict, application=None):
         photo_io = io.BytesIO(photo_bytes)
         photo_io.name = f"tez_taxi_reklama.{_ext}"
         await client.send_file(entity, file=photo_io, force_document=False)
+    await _inline_send(client, entity, ad['id'], ad['chat_id'])
+
+
+async def _inline_send(client, entity, ad_key: str, chat_id) -> None:
+    """Akkaunt nomidan "@Bot ad:<ad_key>" inline natijasini guruhga yuboradi
+    (avval botga o'tish tugmasi bilan, bo'lmasa tugmasiz)."""
+    from handlers import mention_dispatch
     # Avval botga o'tish tugmasi bilan yuboramiz. Guruh URL tugmasini taqiqlagan
     # bo'lsa, ayni reklamani tugmasiz ko'rinishda qayta urinib ko'ramiz.
-    results = await client.inline_query(mention_dispatch.get_bot_username(), f"ad:{ad['id']}", entity=entity)
+    results = await client.inline_query(mention_dispatch.get_bot_username(), f"ad:{ad_key}", entity=entity)
     if not results:
         raise RuntimeError("Bot reklama uchun inline natija qaytarmadi (bot ishlayaptimi / inline yoqilganmi?).")
     try:
         await results[0].click(entity)
-        logger.info("AD_SEND_OK id=%s chat_id=%s button=present", ad['id'], ad['chat_id'])
+        logger.info("AD_SEND_OK id=%s chat_id=%s button=present", ad_key, chat_id)
     except Exception as first_exc:
         name = type(first_exc).__name__
         if name in _WAIT_ERRORS or _is_permanent(first_exc):
             raise
         logger.warning("AD_SEND_BUTTON_FAILED id=%s chat_id=%s error=%s: %s; retry_without_button=1",
-                       ad['id'], ad['chat_id'], name, first_exc)
-        plain_results = await client.inline_query(mention_dispatch.get_bot_username(), f"ad:{ad['id']}:plain", entity=entity)
+                       ad_key, chat_id, name, first_exc)
+        plain_results = await client.inline_query(mention_dispatch.get_bot_username(), f"ad:{ad_key}:plain", entity=entity)
         if not plain_results:
             raise RuntimeError(f"Botga o'tish tugmasi bilan yuborilmadi ({name}: {first_exc}); tugmasiz inline natija ham kelmadi.") from first_exc
         try:
             await plain_results[0].click(entity)
-            logger.info("AD_SEND_OK id=%s chat_id=%s button=removed fallback=1", ad['id'], ad['chat_id'])
+            logger.info("AD_SEND_OK id=%s chat_id=%s button=removed fallback=1", ad_key, chat_id)
         except Exception as second_exc:
             logger.error("AD_SEND_FAILED id=%s chat_id=%s button_retry_error=%s: %s; plain_retry_error=%s: %s",
-                         ad['id'], ad['chat_id'], name, first_exc, type(second_exc).__name__, second_exc)
+                         ad_key, chat_id, name, first_exc, type(second_exc).__name__, second_exc)
             raise RuntimeError(
                 "Reklama tugma bilan ham, tugmasiz ham yuborilmadi. "
                 f"Tugmali urinish: {describe_error(first_exc)}. "
@@ -786,8 +794,23 @@ async def on_inline_ad_query(update, context):
     query_value = inline.query.strip()[3:].strip()
     plain_mode = query_value.endswith(":plain")
     ad_id = query_value[:-6] if plain_mode else query_value
-    ad = storage.get_ad(ad_id)
     uid = getattr(inline.from_user, "id", None)
+    if ad_id.startswith(BOT_AD_PREFIX):  # 🤖 BOT reklamasi (handlers/bot_ads.py)
+        camp = storage.get_bot_ad()
+        known = uid is not None and (int(uid) in _session_users or _session_user_id == int(uid))
+        if not (camp and known and f"{BOT_AD_PREFIX}{camp.get('id')}" == ad_id):
+            await inline.answer([], cache_time=0, is_personal=True)
+            return
+        result = InlineQueryResultArticle(
+            id=f"botads_{camp['id']}_{uuid.uuid4().hex[:8]}",
+            title="🤖 BOT reklamasi",
+            description=_preview(camp["text"], 100),
+            input_message_content=InputTextMessageContent(camp["text"], parse_mode="HTML"),
+            reply_markup=None if plain_mode else build_markup(),
+        )
+        await inline.answer([result], cache_time=0, is_personal=True)
+        return
+    ad = storage.get_ad(ad_id)
     expected_idx = int(ad.get("account_idx", 1)) if ad else None
     allowed_idx = _session_users.get(int(uid)) if uid is not None else None
     if uid is not None and _session_user_id == int(uid):
