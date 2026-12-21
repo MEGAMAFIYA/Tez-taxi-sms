@@ -55,7 +55,8 @@ BUTTON_LABEL = "🚕 TEZ TAXI"
 BOT_AD_PREFIX = "bot_"        # 🤖 BOT reklamasi inline kaliti: "ad:bot_<id>"
 
 ACTIONS = {"ads", "adsadd", "adsview", "adsdel", "adsdelyes", "adsmin", "adssec", "adsok",
-           "adsedit", "adseditf", "adseditmin", "adseditsec", "adspause", "adsplay", "adsskipphoto"}
+           "adsedit", "adseditf", "adseditmin", "adseditsec", "adspause", "adsplay", "adsskipphoto",
+           "adspeople", "adspeopleoff", "adspeopleset"}
 
 # Bu xatolar takrorlanmaydi — yuborishning o'zi imkonsiz bo'lib qolgan (Telethon
 # xato klasslari nomi bo'yicha tekshiriladi: Telethon testlarda bo'lmasligi mumkin).
@@ -228,7 +229,20 @@ def menu_text(user_id: int | None = None) -> str:
     return "\n".join(lines)
 
 
-def menu_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
+def _people_setting_key(account_idx: int | None) -> str:
+    return f"ads_people_{int(account_idx or 1)}"
+
+
+def _people_count(account_idx: int | None) -> int | None:
+    value = storage.get_group_setting(_people_setting_key(account_idx))
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return None
+    return value if 1 <= value <= 10 else None
+
+
+def menu_keyboard(user_id: int | None = None, account_idx: int | None = None) -> InlineKeyboardMarkup:
     rows = []
     for ad in _visible_ads(user_id):
         paused = bool(ad.get("paused"))
@@ -236,6 +250,14 @@ def menu_keyboard(user_id: int | None = None) -> InlineKeyboardMarkup:
         toggle = (InlineKeyboardButton("▶️", callback_data=f"dev:adsplay:{ad['id']}") if paused
                   else InlineKeyboardButton("⏸", callback_data=f"dev:adspause:{ad['id']}"))
         rows.append([InlineKeyboardButton(label[:50], callback_data=f"dev:adsview:{ad['id']}"), toggle])
+    people = _people_count(account_idx)
+    if people is None:
+        rows.append([InlineKeyboardButton("👥 Odam soni belgilash", callback_data="dev:adspeople")])
+    else:
+        rows.append([
+            InlineKeyboardButton(f"👥 Odam soni ({people})", callback_data="dev:adspeople"),
+            InlineKeyboardButton("🗑 O'chirish", callback_data="dev:adspeopleoff"),
+        ])
     rows.append([InlineKeyboardButton("➕ Reklama qo'shish", callback_data="dev:adsadd")])
     rows.append([InlineKeyboardButton("🔄 Yangilash", callback_data="dev:ads")])
     rows.append([InlineKeyboardButton("⬅️ Orqaga", callback_data="dev:menu")])
@@ -823,11 +845,15 @@ async def on_inline_ad_query(update, context):
     if not ad or not allowed:
         await inline.answer([], cache_time=0, is_personal=True)
         return
+    people = _people_count(expected_idx)
+    message_text = ad["text"]
+    if people:
+        message_text = message_text.rstrip() + f"\n\n<b>({people} kishi srochna ketamiz)</b>"
     result = InlineQueryResultArticle(
         id=f"ads_{ad['id']}_{uuid.uuid4().hex[:8]}",
         title="📢 Reklama",
-        description=_preview(ad["text"], 100),
-        input_message_content=InputTextMessageContent(ad["text"], parse_mode="HTML"),
+        description=_preview(message_text, 100),
+        input_message_content=InputTextMessageContent(message_text, parse_mode="HTML"),
         reply_markup=None if plain_mode else build_markup(),
     )
     await inline.answer([result], cache_time=0, is_personal=True)
@@ -987,7 +1013,36 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
 
     if action == "ads":
         context.user_data.pop("dev_action", None)
-        await edit(query, menu_text(user_id), reply_markup=menu_keyboard(user_id), parse_mode="HTML")
+        await edit(query, menu_text(user_id), reply_markup=menu_keyboard(user_id, account_idx), parse_mode="HTML")
+        return DEV_MENU
+
+    if action == "adspeople":
+        rows = [[InlineKeyboardButton(str(n), callback_data=f"dev:adspeopleset:{n}") for n in range(i, min(i + 5, 11))]
+                for i in (1, 6)]
+        rows.append([InlineKeyboardButton("⬅️ Orqaga", callback_data="dev:ads")])
+        current = _people_count(account_idx)
+        label = f"\n\nHozirgi tanlov: {current}" if current else ""
+        await edit(query, "👥 <b>Odam sonini belgilang</b>\n\nTanlangan son barcha reklamalaringiz matni ostiga qo'shiladi." + label,
+                   reply_markup=InlineKeyboardMarkup(rows), parse_mode="HTML")
+        return DEV_MENU
+
+    if action == "adspeopleset":
+        try:
+            count = int(parts[2])
+        except (IndexError, TypeError, ValueError):
+            count = 0
+        if not 1 <= count <= 10:
+            await edit(query, "⚠️ Noto'g'ri odam soni.", reply_markup=_back("dev:ads"), parse_mode="HTML")
+            return DEV_MENU
+        storage.set_group_setting(_people_setting_key(account_idx), count)
+        await edit(query, f"✅ Odam soni {count} qilib belgilandi.\n\n" + menu_text(user_id),
+                   reply_markup=menu_keyboard(user_id, account_idx), parse_mode="HTML")
+        return DEV_MENU
+
+    if action == "adspeopleoff":
+        storage.set_group_setting(_people_setting_key(account_idx), None)
+        await edit(query, "✅ Odam soni qo'shish o'chirildi.\n\n" + menu_text(user_id),
+                   reply_markup=menu_keyboard(user_id, account_idx), parse_mode="HTML")
         return DEV_MENU
 
     if action == "adsadd":
@@ -1091,7 +1146,7 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
             await edit(query, note + "\n\n" + view_text(ad),
                        reply_markup=view_keyboard(ad_id, bool(ad.get("paused"))), parse_mode="HTML")
         else:
-            await edit(query, note + "\n\n" + menu_text(user_id), reply_markup=menu_keyboard(user_id), parse_mode="HTML")
+            await edit(query, note + "\n\n" + menu_text(user_id), reply_markup=menu_keyboard(user_id, account_idx), parse_mode="HTML")
         return DEV_MENU
 
     if action == "adsdel":
@@ -1118,7 +1173,7 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
         stop_task(ad_id)
         storage.remove_ad(ad_id)
         await edit(query, "✅ Reklama to'xtatildi va o'chirildi.\n\n" + menu_text(user_id),
-                   reply_markup=menu_keyboard(user_id), parse_mode="HTML")
+                   reply_markup=menu_keyboard(user_id, account_idx), parse_mode="HTML")
         return DEV_MENU
 
     if action == "adsskipphoto":
@@ -1139,7 +1194,7 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
         pending = context.user_data.get("dev_action") or {}
         if pending.get("type") != "ads_minutes":
             await edit(query, "⚠️ Reklama sessiyasi topilmadi. Qaytadan boshlang.\n\n" + menu_text(user_id),
-                       reply_markup=menu_keyboard(user_id), parse_mode="HTML")
+                       reply_markup=menu_keyboard(user_id, account_idx), parse_mode="HTML")
             return DEV_MENU
         try:
             minutes = int(parts[2])
@@ -1158,7 +1213,7 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
         pending = context.user_data.pop("dev_action", None) or {}
         if pending.get("type") != "ads_confirm":
             await edit(query, "⚠️ Reklama sessiyasi topilmadi (allaqachon tasdiqlangan bo'lishi mumkin).\n\n"
-                       + menu_text(user_id), reply_markup=menu_keyboard(user_id), parse_mode="HTML")
+                       + menu_text(user_id), reply_markup=menu_keyboard(user_id, account_idx), parse_mode="HTML")
             return DEV_MENU
         import cancel_registry
         await edit(query, "⏳ Guruh tekshirilmoqda va birinchi xabar yuborilmoqda...",
@@ -1187,7 +1242,7 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
             "✅ <b>Reklama faollashtirildi.</b>\n\n"
             f"Birinchi xabar <b>{_esc(ad['chat_title'])}</b> guruhiga yuborildi. "
             f"Keyingilari {interval_label(ad)} yuboriladi.\n\n" + menu_text(user_id),
-            reply_markup=menu_keyboard(user_id), parse_mode="HTML",
+            reply_markup=menu_keyboard(user_id, account_idx), parse_mode="HTML",
         )
         return DEV_MENU
 
@@ -1224,7 +1279,7 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
     account_idx = context.user_data.get("ad_account_idx")
     if action.get("ad_id") and not _owns_ad(user_id, storage.get_ad(action.get("ad_id"))):
         context.user_data.pop("dev_action", None)
-        await edit_menu(context, "🚫 Bu reklamga ruxsatingiz yo'q.", menu_keyboard(user_id))
+        await edit_menu(context, "🚫 Bu reklamga ruxsatingiz yo'q.", menu_keyboard(user_id, account_idx))
         return DEV_MENU
     message = update.message
     raw = _msg_text(message)
@@ -1233,7 +1288,7 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
     if kind == "ads_edit_text":
         ad = storage.get_ad(action.get("ad_id"))
         if not ad:
-            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(user_id), menu_keyboard(user_id))
+            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(user_id), menu_keyboard(user_id, account_idx))
             return DEV_MENU
         if not raw:
             context.user_data["dev_action"] = action
@@ -1254,7 +1309,7 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
     if kind == "ads_edit_group":
         ad = storage.get_ad(action.get("ad_id"))
         if not ad:
-            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(user_id), menu_keyboard(user_id))
+            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(user_id), menu_keyboard(user_id, account_idx))
             return DEV_MENU
         chat, error = await check_group(raw, account_idx)
         if error:
@@ -1271,7 +1326,7 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
     if kind == "ads_edit_min":
         ad = storage.get_ad(action.get("ad_id"))
         if not ad:
-            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(user_id), menu_keyboard(user_id))
+            await edit_menu(context, "⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).\n\n" + menu_text(user_id), menu_keyboard(user_id, account_idx))
             return DEV_MENU
         parsed = parse_interval(raw)
         if not parsed:
