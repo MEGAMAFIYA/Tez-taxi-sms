@@ -5,7 +5,7 @@ Bir nechta MUSTAQIL reklama (soni cheklanmagan). Har bir reklama alohida ID bila
   akkaunt · matn · yuborish oralig'i (soniya) · kunlik vaqt oynasi (HH:MM–HH:MM, Asia/Tashkent) ·
   qo'lda to'xtatish holati · taymer holati · oxirgi yuborilgan vaqt · guruhlar.
 
-Yaratish: 1) akkaunt (dinamik ro'yxat) → 2) matn → 3) interval → 4) faollashish vaqti → 5) tasdiqlash.
+Yaratish: 1) akkaunt (dinamik ro'yxat) → 2) matn → 3) interval → 4) faollashish vaqti → 5) guruhlar → 6) tasdiqlash.
 Tasdiqlangandan keyingina saqlanadi va ishga tushadi. Har bosqichda ⬅️ Orqaga / ❌ Bekor qilish bor.
 
 Har kuni avtomatik taymer: oyna boshida reklama faollashadi, oxirida nofaollashadi, ertasi kuni yana
@@ -16,9 +16,10 @@ biri FAOL (pauzada emas) bo'lsa — shu akkauntning BOT reklamasi vaqtincha PAUZ
 to'xtagach (pauza/o'chirish) avtomatik davom etadi, oraliq jadvali buzilmaydi (oxirgi yuborishdan boshlab
 hisoblanadi, "qarz" yuborishlar yo'q). Boshqa obunalar/akkauntlarga ta'sir qilmaydi.
 
-Guruhlar: tanlangan akkauntning oddiy reklamalaridagi guruhlar (reklama yaratilganda saqlab qo'yiladi,
-tahrirlashda "🔄 Guruhlarni yangilash" bilan yangilanadi). Yuborish usuli 📢 Reklama bilan bir xil:
-akkaunt nomidan inline orqali (ads._inline_send), sessiya/ruxsatlar ads._account_client orqali.
+Guruhlar: AVTOMATIK olinmaydi. Har bir BOT reklamasining o'z guruhlar ro'yxati bor (Nomi · ID · Akkaunt);
+admin guruhni ID/@username/havola bilan yoki akkauntning guruhlari ro'yxatidan tanlab qo'shadi va olib tashlaydi.
+Bu faqat shu BOT reklamasiga tegishli — oddiy 📢 reklamalarga ta'sir qilmaydi. Yuborish usuli 📢 Reklama bilan
+bir xil: akkaunt nomidan inline orqali (ads._inline_send), sessiya/ruxsatlar ads._account_client orqali.
 """
 
 import asyncio
@@ -38,9 +39,11 @@ logger = logging.getLogger(__name__)
 ACTIONS = {
     "botads", "botnew", "botview", "botpause", "botplay", "botedit", "botef", "botall",
     "botdel", "botdelyes", "botacc", "botint", "botkeep", "botback", "botok",
+    "botgadd", "botgrm", "botgpick", "botgsel", "botgpg", "botgdone",
 }
 # Bu tugmalar "kutilayotgan kiritish" (dev_action) holatini saqlab qoladi (developer.py > on_callback).
-KEEP_STATE_ACTIONS = {"botacc", "botint", "botkeep", "botback", "botok"}
+KEEP_STATE_ACTIONS = {"botacc", "botint", "botkeep", "botback", "botok",
+                      "botgadd", "botgrm", "botgpick", "botgsel", "botgpg", "botgdone"}
 
 SEND_GAP_SEC = 1.0              # bitta akkauntning ketma-ket yuborishlari orasidagi pauza
 RESTART_FIRST_DELAY_SEC = 60    # qayta ishga tushgandan keyin birinchi yuborishgacha (maks.)
@@ -50,9 +53,14 @@ ERROR_RETRY_SEC = 5.0           # kutilmagan xatodan keyin tsikl qayta urinadi (
 PAGE_SIZE = 8
 NAME_LOOKUP_TIMEOUT_SEC = 8.0
 INTERVAL_PRESETS = (30, 60, 120, 300, 600, 1800)
-STEPS = ("account", "text", "interval", "window", "confirm")
-TEXT_STEPS = {"text", "interval", "window"}
-FIELDS = {"account": "Akkaunt", "text": "Matn", "interval": "Interval", "window": "Faollashish vaqti"}
+STEPS = ("account", "text", "interval", "window", "groups", "confirm")
+SUBSTEPS = {"groups_add": "groups", "groups_pick": "groups"}   # guruhlar bosqichining ichki ekranlari
+TEXT_STEPS = {"text", "interval", "window", "groups_add"}
+FIELDS = {"account": "Akkaunt", "text": "Matn", "interval": "Interval", "window": "Faollashish vaqti",
+          "groups": "Guruhlar"}
+DIALOGS_LIMIT = 500
+DIALOGS_TIMEOUT_SEC = 30.0
+MAX_REFS_PER_MESSAGE = 20
 
 _tasks: dict[str, asyncio.Task] = {}               # ad_id -> fon vazifasi (har reklamaga bittadan)
 _running: set[str] = set()                         # hozir yuborish davri ketayotgan reklamalar (ikki marta yuborilmasin)
@@ -171,16 +179,13 @@ def gate_blockers(ad: dict) -> list[dict]:
     return [a for a in ordinary_ads_for_account(idx) if not a.get("paused")]
 
 
-def account_targets(idx) -> list[dict]:
-    """Akkauntning oddiy reklamalaridagi guruhlar (takrorlarsiz)."""
-    seen, out = set(), []
-    for a in ordinary_ads_for_account(idx):
-        cid = int(a["chat_id"])
-        if cid in seen:
-            continue
-        seen.add(cid)
-        out.append({"chat_id": cid, "chat_title": str(a.get("chat_title") or cid)[:120]})
-    return out
+async def account_dialogs(idx) -> list[dict]:
+    """Akkaunt a'zo bo'lgan guruhlar (tanlash uchun): [{"id": ..., "title": ...}]. Xato bo'lsa exception ko'tariladi."""
+    client = await ads._account_client(idx)
+    dialogs = await asyncio.wait_for(client.get_dialogs(limit=DIALOGS_LIMIT), DIALOGS_TIMEOUT_SEC)
+    groups = [{"id": int(d.id), "title": str(getattr(d, "name", None) or d.id)[:120]}
+              for d in dialogs if getattr(d, "is_group", False) and getattr(d, "id", None) is not None]
+    return sorted(groups, key=lambda g: g["title"].lower())
 
 
 def status_of(ad: dict) -> str:
@@ -533,10 +538,20 @@ def list_screen(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), _kb(rows)
 
 
+def group_lines(targets: list[dict], idx, start: int = 1, limit: int | None = None) -> str:
+    """Guruhlar ro'yxati: Nomi · ID · Ak (guruhga ega akkaunt)."""
+    label = _esc(account_label(idx))
+    shown = targets if limit is None else targets[:limit]
+    lines = [f"{n}. 📍 <b>{_esc(t.get('chat_title') or t['chat_id'])}</b>\n   🆔 <code>{t['chat_id']}</code>\n   👤 Ak: {label}"
+             for n, t in enumerate(shown, start=start)]
+    if limit is not None and len(targets) > limit:
+        lines.append(f"… yana {len(targets) - limit} ta")
+    return "\n".join(lines)
+
+
 def _targets_block(ad: dict) -> str:
-    titles = [t.get("chat_title") or str(t["chat_id"]) for t in ad.get("targets", [])]
-    shown = ", ".join(_esc(t) for t in titles[:15]) + (f" …(+{len(titles) - 15})" if len(titles) > 15 else "")
-    return f"📨 Guruhlar: <b>{len(titles)}</b>" + (f"\n   {shown}" if titles else "")
+    targets = ad.get("targets", [])
+    return f"📨 Guruhlar: <b>{len(targets)}</b>" + ("\n" + group_lines(targets, ad["account_idx"], limit=10) if targets else "")
 
 
 def view_screen(ad: dict) -> tuple[str, InlineKeyboardMarkup]:
@@ -555,7 +570,7 @@ def view_screen(ad: dict) -> tuple[str, InlineKeyboardMarkup]:
               else _btn("⏸ Vaqtincha to'xtatish", f"dev:botpause:{ad['id']}"))
     return text, _kb([
         [toggle],
-        [_btn("✏️ Tahrirlash", f"dev:botedit:{ad['id']}")],
+        [_btn("✏️ Tahrirlash", f"dev:botedit:{ad['id']}"), _btn("📨 Guruhlar", f"dev:botef:{ad['id']}:groups")],
         [_btn("🗑 O'chirish", f"dev:botdel:{ad['id']}")],
         [_btn("🔄 Yangilash", f"dev:botview:{ad['id']}"), _btn("⬅️ Orqaga", "dev:botads")],
     ])
@@ -567,7 +582,7 @@ def edit_screen(ad: dict, note: str = "") -> tuple[str, InlineKeyboardMarkup]:
     return text, _kb([
         [_btn("👤 Akkaunt", f"dev:botef:{i}:account"), _btn("💬 Matn", f"dev:botef:{i}:text")],
         [_btn("⏱ Interval", f"dev:botef:{i}:interval"), _btn("🕒 Vaqt", f"dev:botef:{i}:window")],
-        [_btn("🔄 Guruhlarni yangilash", f"dev:botef:{i}:groups")],
+        [_btn("📨 Guruhlar", f"dev:botef:{i}:groups")],
         [_btn("🔁 Hammasini qayta kiritish", f"dev:botall:{i}")],
         [_btn("⬅️ Orqaga", f"dev:botview:{i}")],
     ])
@@ -576,15 +591,18 @@ def edit_screen(ad: dict, note: str = "") -> tuple[str, InlineKeyboardMarkup]:
 # ----- bosqichli oqim (yaratish / hammasini tahrirlash / bitta maydonni tahrirlash) -----
 
 def _new_pending(mode: str, ad: dict | None = None, single: str | None = None) -> dict:
-    values = {}
     if ad:
         values = {"account_idx": ad["account_idx"], "text": ad["text"], "interval_sec": ad["interval_sec"],
-                  "start": ad["start"], "end": ad["end"]}
+                  "start": ad["start"], "end": ad["end"], "targets": list(ad.get("targets") or [])}
+    else:
+        values = {"targets": []}
     return {"type": "bot_wiz", "mode": mode, "ad_id": ad["id"] if ad else None, "single": single,
             "step": single or "account", "values": values}
 
 
 def _nav_row(pending: dict, step: str) -> list:
+    if step in SUBSTEPS:
+        return [_btn("⬅️ Guruhlarga qaytish", "dev:botback")]
     if pending.get("single"):
         return [_btn("⬅️ Orqaga", f"dev:botedit:{pending['ad_id']}")]
     cancel_cb = f"dev:botview:{pending['ad_id']}" if pending["mode"] == "edit" else "dev:botads"
@@ -597,7 +615,7 @@ def _nav_row(pending: dict, step: str) -> list:
 def _step_title(pending: dict, step: str) -> str:
     if pending.get("single"):
         return f"✏️ <b>{FIELDS[pending['single']]}ni o'zgartirish</b>"
-    n = STEPS.index(step) + 1
+    n = STEPS.index(SUBSTEPS.get(step, step)) + 1
     head = "➕ <b>Yangi BOT reklamasi</b>" if pending["mode"] == "new" else "✏️ <b>Reklamani qayta kiritish</b>"
     return f"{head} — {n}/{len(STEPS)}"
 
@@ -610,7 +628,7 @@ def _keep_row(pending: dict) -> list:
 
 def confirm_text(pending: dict) -> str:
     v = pending["values"]
-    targets = pending.get("targets") or account_targets(v["account_idx"])
+    targets = v.get("targets") or []
     lines = [
         _step_title(pending, "confirm"), "",
         "Barcha sozlamalarni tekshiring:\n",
@@ -621,6 +639,7 @@ def confirm_text(pending: dict) -> str:
         f"🕓 Tugash: <b>{v['end']}</b>" + (" <i>(yarim tundan o'tadi)</i>" if v["start"] > v["end"] else ""),
         f"🌍 Vaqt zonasi: {sched.TZ_NAME} · har kuni takrorlanadi",
         f"📨 Guruhlar: <b>{len(targets)}</b>",
+        group_lines(targets, v["account_idx"], limit=10),
     ]
     uid = subscriber_uid(v["account_idx"])
     if uid is not None:
@@ -628,6 +647,59 @@ def confirm_text(pending: dict) -> str:
                      "avtomatik pauzada turadi va oddiy reklama tugagach davom etadi.</i>")
     lines.append("\nTasdiqlasangiz saqlanadi va ishga tushadi.")
     return "\n".join(lines)
+
+
+def _groups_screen(pending: dict, head: str) -> tuple[str, InlineKeyboardMarkup]:
+    v = pending["values"]
+    targets = v.get("targets") or []
+    pages = max(1, -(-len(targets) // PAGE_SIZE))
+    page = min(max(0, int(pending.get("gpage", 0))), pages - 1)
+    pending["gpage"] = page
+    first = page * PAGE_SIZE
+    chunk = targets[first:first + PAGE_SIZE]
+    body = (f"Guruhlar: <b>{len(targets)}</b>" + (f" · sahifa {page + 1}/{pages}" if pages > 1 else "") + "\n\n"
+            + group_lines(chunk, v["account_idx"], start=first + 1)) if targets else \
+        "<i>Hali guruh qo'shilmagan.</i>"
+    rows = [[_btn(f"➖ {t.get('chat_title') or t['chat_id']}"[:60], f"dev:botgrm:{t['chat_id']}")] for t in chunk]
+    if pages > 1:
+        nav_pages = []
+        if page > 0:
+            nav_pages.append(_btn("◀️", f"dev:botgpg:{page - 1}"))
+        if page < pages - 1:
+            nav_pages.append(_btn("▶️", f"dev:botgpg:{page + 1}"))
+        rows.append(nav_pages)
+    rows.append([_btn("📋 Akkaunt guruhlaridan tanlash", "dev:botgpick:0")])
+    rows.append([_btn("✍️ ID / @username / havola bilan qo'shish", "dev:botgadd")])
+    if targets:
+        rows.append([_btn("✅ Tayyor" if pending.get("single") else "✅ Tayyor — davom etish", "dev:botgdone")])
+    rows.append(_nav_row(pending, "groups"))
+    note = ("Guruhni ➖ bilan olib tashlaysiz. <i>Bu faqat shu BOT reklamasi ro'yxatiga ta'sir qiladi — "
+            "oddiy 📢 reklamalar o'zgarmaydi.</i>")
+    return head + body + "\n\n" + note, _kb(rows)
+
+
+def _pick_screen(pending: dict, head: str, nav: list) -> tuple[str, InlineKeyboardMarkup]:
+    dialogs = pending.get("dialogs") or []
+    have = {t["chat_id"] for t in pending["values"].get("targets") or []}
+    pages = max(1, -(-len(dialogs) // PAGE_SIZE))
+    page = min(max(0, int(pending.get("dpage", 0))), pages - 1)
+    pending["dpage"] = page
+    chunk = dialogs[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+    if not dialogs:
+        return head + "Akkaunt a'zo bo'lgan guruh topilmadi.", _kb([[_btn("🔄 Qayta yuklash", "dev:botgpick:0:1")], nav])
+    rows = [[_btn(f"{'✅' if d['id'] in have else '➕'} {d['title']}"[:60], f"dev:botgsel:{d['id']}")] for d in chunk]
+    if pages > 1:
+        nav_pages = []
+        if page > 0:
+            nav_pages.append(_btn("◀️", f"dev:botgpick:{page - 1}"))
+        if page < pages - 1:
+            nav_pages.append(_btn("▶️", f"dev:botgpick:{page + 1}"))
+        rows.append(nav_pages)
+    rows.append([_btn("🔄 Qayta yuklash", f"dev:botgpick:{page}:1")])
+    text = (head + f"<b>{_esc(account_label(pending['values']['account_idx']))}</b> akkauntidagi guruhlar: "
+            f"<b>{len(dialogs)}</b>" + (f" · sahifa {page + 1}/{pages}" if pages > 1 else "") +
+            "\nBosib qo'shing (➕) yoki olib tashlang (✅).")
+    return text, _kb(rows + [nav])
 
 
 async def _step_screen(pending: dict, note: str = "") -> tuple[str, InlineKeyboardMarkup]:
@@ -654,6 +726,15 @@ async def _step_screen(pending: dict, note: str = "") -> tuple[str, InlineKeyboa
         return (head + "Reklama <b>faol bo'ladigan vaqt</b> (har kuni, 24 soatlik format, Toshkent vaqti):\n"
                 "<code>12:30 - 14:30</code>\nYarim tundan o'tishi mumkin: <code>22:00 - 02:00</code>",
                 _kb(_keep_row(pending) + [nav]))
+    if step == "groups":
+        return _groups_screen(pending, head)
+    if step == "groups_add":
+        return (head + "Qo'shiladigan guruhlarni yuboring: <b>ID</b> (<code>-1001234567890</code>), "
+                "<code>@username</code> yoki taklif havolasi (<code>t.me/+...</code>). Bir nechtasini "
+                "alohida qatorlarga yozishingiz mumkin.\nGuruh tanlangan akkaunt orqali tekshiriladi.",
+                _kb([nav]))
+    if step == "groups_pick":
+        return _pick_screen(pending, head, nav)
     ok_label = "✅ Tasdiqlash va ishga tushirish" if pending["mode"] == "new" else "✅ Tasdiqlash va saqlash"
     return confirm_text(pending), _kb([[_btn(ok_label, "dev:botok")], nav])
 
@@ -676,11 +757,6 @@ def _pending(context, step: str | None = None) -> dict | None:
 
 async def _show_step(step: str, pending: dict, context, edit, states, note: str = ""):
     pending["step"] = step
-    if step == "confirm":  # akkaunt o'zgarmagan bo'lsa saqlangan guruhlar, aks holda akkauntning hozirgi guruhlari
-        existing = storage.get_bot_ad(pending["ad_id"]) if pending.get("ad_id") else None
-        idx = pending["values"]["account_idx"]
-        keep = existing and int(existing["account_idx"]) == int(idx) and existing.get("targets")
-        pending["targets"] = existing["targets"] if keep else account_targets(idx)
     context.user_data["dev_action"] = pending
     text, kb = await _step_screen(pending, note)
     await edit(text, kb)
@@ -703,24 +779,16 @@ async def _commit_single(pending: dict, field: str, value_fields: dict, context,
     if not ad:
         await edit("⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).", _back())
         return states[0]
-    fields = dict(value_fields)
+    ad = apply_edit(context.application, ad_id, **value_fields)
+    note = f"✅ {FIELDS[field]} yangilandi."
     if field == "account":
-        fields["targets"] = account_targets(fields["account_idx"])
-    ad = apply_edit(context.application, ad_id, **fields)
-    text, kb = edit_screen(ad, f"✅ {FIELDS[field]} yangilandi.")
+        note += " Guruhlar ro'yxati o'zgarmadi — yangi akkaunt guruhga a'zo bo'lmasa, avtomatik qo'shilishga urinadi."
+    text, kb = edit_screen(ad, note)
     await edit(text, kb)
     return states[0]
 
 
-def _account_has_targets(pending: dict, idx: int) -> bool:
-    if account_targets(idx):
-        return True
-    ad = storage.get_bot_ad(pending["ad_id"]) if pending.get("ad_id") else None
-    return bool(ad and ad.get("targets") and int(ad["account_idx"]) == int(idx))
-
-
-NO_TARGETS = ("⚠️ Bu akkauntda oddiy 📢 reklama guruhlari yo'q — BOT reklamasi yuboradigan guruh topilmadi. "
-              "Avval 📢 Reklama orqali guruh qo'shing yoki boshqa akkauntni tanlang.")
+NO_GROUPS = "⚠️ Kamida bitta guruh qo'shing."
 SESSION_LOST = "⚠️ Sessiya topilmadi (allaqachon tasdiqlangan yoki bekor qilingan bo'lishi mumkin)."
 
 
@@ -774,8 +842,6 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
             idx = -1
         if not is_valid_account(idx):
             return await _show_step("account", pending, context, edit, states, "⚠️ Noto'g'ri akkaunt tanlandi.")
-        if not _account_has_targets(pending, idx):
-            return await _show_step("account", pending, context, edit, states, NO_TARGETS)
         return await _after_value(pending, "account", {"account_idx": idx}, context, edit, states)
 
     if action == "botint":
@@ -799,10 +865,16 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
 
     if action == "botback":
         pending = _pending(context)
-        if not pending or pending.get("single") or pending.get("step") not in STEPS[1:]:
+        step = pending.get("step") if pending else None
+        if step in SUBSTEPS:  # guruhlar ichki ekranlaridan guruhlar ro'yxatiga
+            return await _show_step(SUBSTEPS[step], pending, context, edit, states)
+        if not pending or pending.get("single") or step not in STEPS[1:]:
             await edit(SESSION_LOST, _back())
             return DEV_MENU
-        return await _show_step(STEPS[STEPS.index(pending["step"]) - 1], pending, context, edit, states)
+        return await _show_step(STEPS[STEPS.index(step) - 1], pending, context, edit, states)
+
+    if action in ("botgadd", "botgrm", "botgpick", "botgsel", "botgpg", "botgdone"):
+        return await _handle_groups_action(action, arg, update, context, edit, states)
 
     if action == "botok":
         pending = context.user_data.pop("dev_action", None) or {}
@@ -840,15 +912,6 @@ async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, D
 
         if action == "botef":
             field = arg(3)
-            if field == "groups":
-                targets = account_targets(ad["account_idx"])
-                if not targets:
-                    text, kb = edit_screen(ad, NO_TARGETS)
-                else:
-                    ad = apply_edit(context.application, ad["id"], targets=targets)
-                    text, kb = edit_screen(ad, f"✅ Guruhlar yangilandi: {len(targets)} ta.")
-                await edit(text, kb)
-                return DEV_MENU
             if field not in FIELDS:
                 return await missing()
             return await _show_step(field, _new_pending("edit", ad, single=field), context, edit, states)
@@ -880,6 +943,8 @@ def _validate_values(v: dict) -> str | None:
         return "Interval noto'g'ri."
     if not sched.valid_window(v.get("start"), v.get("end")):
         return "Faollashish vaqti noto'g'ri."
+    if not v.get("targets"):
+        return "Kamida bitta guruh kerak."
     return None
 
 
@@ -890,20 +955,14 @@ async def _confirm(pending: dict, update, context, edit, states):
         await edit(f"❌ <b>Saqlanmadi.</b> {_esc(error)}", _back())
         return states[0]
     if pending["mode"] == "new":
-        targets = account_targets(v["account_idx"])
-        if not targets:
-            await edit(NO_TARGETS, _back())
-            return states[0]
+        targets = list(v["targets"])
         ad = create_ad(context.application, account_idx=v["account_idx"], text=v["text"],
                        interval_sec=v["interval_sec"], start_hhmm=v["start"], end_hhmm=v["end"],
                        created_by=int(update.effective_user.id), targets=targets)
         note = "🚀 <b>BOT reklamasi saqlandi va ishga tushdi.</b>"
     else:
         fields = {"account_idx": v["account_idx"], "text": v["text"], "interval_sec": v["interval_sec"],
-                  "start": v["start"], "end": v["end"]}
-        existing = storage.get_bot_ad(pending["ad_id"])
-        if existing and int(existing["account_idx"]) != int(v["account_idx"]):
-            fields["targets"] = account_targets(v["account_idx"])
+                  "start": v["start"], "end": v["end"], "targets": list(v["targets"])}
         ad = apply_edit(context.application, pending["ad_id"], **fields)
         if not ad:
             await edit("⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).", _back())
@@ -949,8 +1008,137 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
                                 f"{sched.MAX_INTERVAL_SEC} soniya oralig'ida butun son kiriting (0 mumkin emas).")
         return await _after_value(action, "interval", {"interval_sec": seconds}, context, edit, states)
 
+    if step == "groups_add":
+        return await _add_groups_from_text(action, raw, context, edit, states)
+
     window = sched.parse_window(raw)  # step == "window"
     if window is None:
         return await reject(f"⚠️ Vaqt noto'g'ri: «{_esc(raw[:30])}». Format: <code>12:30 - 14:30</code> "
                             "(24 soatlik, boshlanish va tugash bir xil bo'lmasin).")
     return await _after_value(action, "window", {"start": window[0], "end": window[1]}, context, edit, states)
+
+
+# ============================================================
+# Guruhlar ro'yxati (faqat shu BOT reklamasi uchun)
+# ============================================================
+
+async def _save_groups(pending: dict, targets: list[dict], context) -> bool:
+    """Ro'yxatni saqlaydi: bosqichli oqimda — oqim ichida; alohida tahrirda — darhol reklamaga (oddiy reklamalarga tegmaydi)."""
+    pending["values"]["targets"] = targets
+    if pending.get("single") == "groups":
+        return apply_edit(context.application, pending["ad_id"], targets=targets) is not None
+    return True
+
+
+async def _add_groups_from_text(pending: dict, raw: str, context, edit, states):
+    import re
+    refs = [r for r in re.split(r"[\s,;]+", raw or "") if r][:MAX_REFS_PER_MESSAGE]
+    if not refs:
+        return await _show_step("groups_add", pending, context, edit, states, "⚠️ Guruh ID/@username/havolasini yuboring.")
+    idx = pending["values"]["account_idx"]
+    targets = list(pending["values"].get("targets") or [])
+    known = {t["chat_id"] for t in targets}
+    notes = []
+    for ref in refs:
+        chat, error = await ads.check_group(ref, idx)
+        if error:
+            notes.append(f"⚠️ <code>{_esc(ref[:40])}</code>: {error}")
+            continue
+        cid = int(chat.id)
+        title = str(chat.title or cid)[:120]
+        if cid in known:
+            notes.append(f"ℹ️ Allaqachon ro'yxatda: <b>{_esc(title)}</b>")
+            continue
+        known.add(cid)
+        targets.append({"chat_id": cid, "chat_title": title})
+        notes.append(f"✅ Qo'shildi: <b>{_esc(title)}</b> (<code>{cid}</code>)")
+    if not await _save_groups(pending, targets, context):
+        context.user_data.pop("dev_action", None)
+        await edit("⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).", _back())
+        return states[0]
+    pending["gpage"] = max(0, (len(targets) - 1) // PAGE_SIZE)
+    return await _show_step("groups", pending, context, edit, states, "\n".join(notes))
+
+
+async def _handle_groups_action(action, arg, update, context, edit, states):
+    pending = _pending(context)
+    step = pending.get("step") if pending else None
+    if step not in ("groups", "groups_add", "groups_pick"):
+        await edit(SESSION_LOST, _back())
+        return states[0]
+    targets = list(pending["values"].get("targets") or [])
+
+    async def persist(new_targets) -> bool:
+        if await _save_groups(pending, new_targets, context):
+            return True
+        context.user_data.pop("dev_action", None)
+        await edit("⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).", _back())
+        return False
+
+    if action == "botgadd":
+        return await _show_step("groups_add", pending, context, edit, states)
+
+    if action == "botgpg":
+        try:
+            pending["gpage"] = int(arg(2))
+        except ValueError:
+            pass
+        return await _show_step("groups", pending, context, edit, states)
+
+    if action == "botgrm":
+        try:
+            cid = int(arg(2))
+        except ValueError:
+            cid = None
+        left = [t for t in targets if t["chat_id"] != cid]
+        if len(left) != len(targets) and not await persist(left):
+            return states[0]
+        removed = [t for t in targets if t["chat_id"] == cid]
+        note = f"➖ Olib tashlandi: <b>{_esc(removed[0].get('chat_title') or cid)}</b>" if removed else ""
+        return await _show_step("groups", pending, context, edit, states, note)
+
+    if action == "botgpick":
+        try:
+            pending["dpage"] = int(arg(2) or 0)
+        except ValueError:
+            pending["dpage"] = 0
+        if "dialogs" not in pending or arg(3) == "1":
+            try:
+                pending["dialogs"] = await account_dialogs(pending["values"]["account_idx"])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                pending.pop("dialogs", None)
+                return await _show_step("groups", pending, context, edit, states,
+                                        f"⚠️ Akkaunt guruhlarini olib bo'lmadi: {_esc(ads.describe_error(exc))}")
+        return await _show_step("groups_pick", pending, context, edit, states)
+
+    if action == "botgsel":
+        try:
+            cid = int(arg(2))
+        except ValueError:
+            cid = None
+        dialog = next((d for d in pending.get("dialogs") or [] if d["id"] == cid), None)
+        if dialog is None:
+            return await _show_step("groups_pick", pending, context, edit, states, "⚠️ Guruh topilmadi — ro'yxatni qayta yuklang.")
+        if any(t["chat_id"] == cid for t in targets):
+            targets = [t for t in targets if t["chat_id"] != cid]
+        else:
+            targets.append({"chat_id": cid, "chat_title": dialog["title"]})
+        if not await persist(targets):
+            return states[0]
+        return await _show_step("groups_pick", pending, context, edit, states)
+
+    # botgdone
+    if not targets:
+        return await _show_step("groups", pending, context, edit, states, NO_GROUPS)
+    if pending.get("single"):
+        context.user_data.pop("dev_action", None)
+        ad = storage.get_bot_ad(pending["ad_id"])
+        if not ad:
+            await edit("⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).", _back())
+            return states[0]
+        text, kb = edit_screen(ad, f"✅ Guruhlar yangilandi: {len(targets)} ta.")
+        await edit(text, kb)
+        return states[0]
+    return await _show_step("confirm", pending, context, edit, states)

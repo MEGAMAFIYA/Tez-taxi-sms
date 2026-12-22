@@ -96,8 +96,17 @@ class Base(unittest.TestCase):
         self._saved = (dict(storage._data["ads"]), dict(storage._data["bot_ads"]), storage._data.get("bot_ad"))
         storage._data["ads"], storage._data["bot_ads"], storage._data["bot_ad"] = {}, {}, {}
         self.sent, self.errors = [], {}
-        self.clients = {1001: types.SimpleNamespace(idx=1001), 1002: types.SimpleNamespace(idx=1002),
-                        1: types.SimpleNamespace(idx=1)}
+        self.dialogs = {1001: [(-1001, "Qarindoshlar", True), (-1002, "Do'stlar", True), (-1009, "Kanal", False)],
+                        1002: [(-1003, "Sevinch guruhi", True)], 1: []}
+
+        def make_client(i):
+            async def get_dialogs(limit=None):
+                if self.dialogs_error:
+                    raise self.dialogs_error
+                return [types.SimpleNamespace(id=d, name=n, is_group=g) for d, n, g in self.dialogs[i]]
+            return types.SimpleNamespace(idx=i, get_dialogs=get_dialogs)
+        self.dialogs_error = None
+        self.clients = {i: make_client(i) for i in (1001, 1002, 1)}
         self.client_error = None
         self.clock = Clock(ts(12, 0))
         self.app = types.SimpleNamespace(bot=Bot())
@@ -199,16 +208,6 @@ class Accounts(Base):
     def test_non_primary_account_1_is_not_listed_as_it_is_unreachable(self):
         with patch.object(telegram_mtproto, "primary_index", lambda: 2):
             self.assertEqual([o["idx"] for o in bot_ads.account_options() if o["kind"] == "admin"], [1])  # asosiy(2) -> 1
-
-    def test_targets_are_deduped_and_per_account(self):
-        self.ordinary(111, -1001, "A")
-        self.ordinary(111, -1001, "A dup")
-        self.ordinary(111, -1002, "B", paused=True)
-        self.ordinary(222, -1003, "C")
-        self.ordinary(999, -1004, "Admin guruhi")
-        self.assertEqual([t["chat_id"] for t in bot_ads.account_targets(1001)], [-1001, -1002])
-        self.assertEqual([t["chat_id"] for t in bot_ads.account_targets(1002)], [-1003])
-        self.assertEqual([t["chat_id"] for t in bot_ads.account_targets(1)], [-1004])
 
 
 class Gate(Base):
@@ -611,12 +610,19 @@ class Flow(Base):
         self._old = (sys.modules.get("handlers.developer"), getattr(handlers, "developer", None))
         sys.modules["handlers.developer"] = fake_dev
         handlers.developer = fake_dev
+        async def check_group(raw, account_idx=None):
+            if "bad" in raw:
+                return None, "Akkaunt bu guruhni topa olmadi"
+            return types.SimpleNamespace(id=int(raw), title=f"Guruh {raw}"), None
+        self._cg = patch.object(ads, "check_group", check_group)
+        self._cg.start()
         self.ctx = types.SimpleNamespace(user_data={}, application=self.app)
         self.q = types.SimpleNamespace(message=types.SimpleNamespace(chat_id=1, message_id=2))
         self.admin = types.SimpleNamespace(effective_user=types.SimpleNamespace(id=1))
 
     def tearDown(self):
         import handlers
+        self._cg.stop()
         old, old_attr = self._old
         if old is None:
             sys.modules.pop("handlers.developer", None)
@@ -654,12 +660,15 @@ class Flow(Base):
         kb = self.screens[-1][1]
         return [b.text for row in kb.inline_keyboard for b in row] if kb else []
 
-    def create(self, idx=1001, text="Salom", interval="60", window="12:30 - 14:30"):
+    def create(self, idx=1001, text="Salom", interval="60", window="12:30 - 14:30", groups=("-1001",)):
         self.cb("botnew")
         self.cb("botacc", idx)
         self.say(text, html=f"<b>{text}</b>")
         self.say(interval)
         self.say(window)
+        self.cb("botgadd")
+        self.say("\n".join(groups))
+        self.cb("botgdone")
         self.cb("botok")
         return storage.get_bot_ads()[-1]
 
@@ -686,28 +695,129 @@ class Flow(Base):
         self.assertEqual(self.say("25:00 - 14:30"), "TEXT")                         # noto'g'ri vaqt
         self.assertEqual(self.say("12:30 - 12:30"), "TEXT")
         self.assertEqual(self.ctx.user_data["dev_action"]["step"], "window")
-        self.assertEqual(self.say("12:30 - 14:30"), "MENU")                         # 5-bosqich: tasdiqlash
+        self.assertEqual(self.say("12:30 - 14:30"), "MENU")                         # 5-bosqich: guruhlar (avto olinmaydi)
+        self.assertEqual(self.ctx.user_data["dev_action"]["step"], "groups")
+        self.assertIn("Hali guruh qo'shilmagan", self.screens[-1][0])
+        self.assertNotIn("dev:botgdone", self.buttons())                            # guruhsiz davom etib bo'lmaydi
+        self.assertEqual(self.cb("botgdone"), "MENU")
+        self.assertIn("Kamida bitta guruh", self.screens[-1][0])
+        self.assertEqual(self.cb("botgadd"), "TEXT")
+        self.assertEqual(self.say("bad-ref"), "MENU")                               # xato: ro'yxat bo'sh qoladi
+        self.assertIn("topa olmadi", self.screens[-1][0])
+        self.cb("botgadd")
+        self.say("1259373999")
+        screen = self.screens[-1][0]
+        for must in ("Guruh 1259373999", "1259373999", "Ak:", "Davron"):            # Nomi · ID · Ak
+            self.assertIn(must, screen)
+        self.assertEqual(self.cb("botgdone"), "MENU")                               # 6-bosqich: tasdiqlash
         text = self.screens[-1][0]
-        for must in ("Davron", "Salom", "60 soniyada", "12:30", "14:30", "dev:botok"):
+        for must in ("Davron", "Salom", "60 soniyada", "12:30", "14:30", "Guruh 1259373999", "dev:botok"):
             self.assertIn(must, text + " ".join(self.buttons()))
         self.assertEqual(storage.get_bot_ads(), [])                                 # tasdiqlanmaguncha SAQLANMAYDI
         self.cb("botok")
         (ad,) = storage.get_bot_ads()
         self.assertEqual((ad["account_idx"], ad["text"], ad["interval_sec"], ad["start"], ad["end"]),
                          (1001, "<b>Salom</b>", 60, "12:30", "14:30"))
-        self.assertEqual([t["chat_id"] for t in ad["targets"]], [-1001])
+        self.assertEqual(ad["targets"], [{"chat_id": 1259373999, "chat_title": "Guruh 1259373999"}])
         self.assertFalse(ad["paused"])
         self.assertEqual(ad["last_sent_ts"], 0.0)
         self.assertNotIn("dev_action", self.ctx.user_data)
 
-    def test_cannot_create_for_account_without_groups_or_unknown_account(self):
+    def test_unknown_account_rejected_and_groups_never_taken_from_ordinary_ads(self):
+        self.ordinary(111, -1001, "Oddiy reklama guruhi")                          # avtomatik olinmasligi kerak
         self.cb("botnew")
-        self.cb("botacc", 1001)                                                     # ordinary reklama yo'q
-        self.assertIn("guruhlari yo'q", self.screens[-1][0])
-        self.assertEqual(self.ctx.user_data["dev_action"]["step"], "account")
         self.cb("botacc", 424242)
         self.assertIn("Noto'g'ri akkaunt", self.screens[-1][0])
+        self.cb("botacc", 1001)
+        self.say("x")
+        self.say("60")
+        self.say("12:30 - 14:30")
+        self.assertIn("Hali guruh qo'shilmagan", self.screens[-1][0])
+        self.assertEqual(self.ctx.user_data["dev_action"]["values"]["targets"], [])
         self.assertEqual(storage.get_bot_ads(), [])
+
+    def test_confirm_requires_at_least_one_group(self):
+        err = bot_ads._validate_values({"account_idx": 1001, "text": "x", "interval_sec": 60,
+                                        "start": "12:30", "end": "14:30", "targets": []})
+        self.assertIn("guruh", err)
+
+    def test_group_list_add_pick_remove_in_wizard_and_ordinary_ads_untouched(self):
+        ordinary = self.ordinary(111, -1001, "Oddiy")
+        self.cb("botnew")
+        self.cb("botacc", 1001)
+        self.say("x")
+        self.say("60")
+        self.say("12:30 - 14:30")
+        # akkaunt guruhlaridan tanlash (kanallar ko'rsatilmaydi)
+        self.cb("botgpick", 0)
+        self.assertEqual(self.ctx.user_data["dev_action"]["step"], "groups_pick")
+        self.assertIn("dev:botgsel:-1001", self.buttons())
+        self.assertIn("dev:botgsel:-1002", self.buttons())
+        self.assertNotIn("dev:botgsel:-1009", self.buttons())
+        self.cb("botgsel", -1001)
+        self.cb("botgsel", -1002)
+        self.assertTrue(any(l.startswith("✅ Qarindoshlar") for l in self.labels()))
+        self.cb("botgsel", -1002)                                                   # yana bosilsa — olib tashlanadi
+        self.assertTrue(any(l.startswith("➕ Do'stlar") for l in self.labels()))
+        self.cb("botback")                                                          # guruhlar ro'yxatiga qaytish
+        self.assertEqual(self.ctx.user_data["dev_action"]["step"], "groups")
+        self.assertIn("Qarindoshlar", self.screens[-1][0])
+        self.assertIn("-1001", self.screens[-1][0])
+        # ko'p qatorli qo'shish: dublikat va xato e'tibordan chetda
+        self.cb("botgadd")
+        self.say("-1001\n555\nbad\n555")
+        self.assertEqual([t["chat_id"] for t in self.ctx.user_data["dev_action"]["values"]["targets"]], [-1001, 555])
+        # olib tashlash
+        self.cb("botgrm", 555)
+        self.assertEqual([t["chat_id"] for t in self.ctx.user_data["dev_action"]["values"]["targets"]], [-1001])
+        self.cb("botgdone")
+        self.cb("botok")
+        (ad,) = storage.get_bot_ads()
+        self.assertEqual([t["chat_title"] for t in ad["targets"]], ["Qarindoshlar"])
+        self.assertIsNotNone(storage.get_ad(ordinary["id"]))                        # oddiy reklama o'zgarmadi
+
+    def test_group_edit_on_existing_ad_saves_immediately_and_only_for_that_ad(self):
+        self.ordinary(111, -1001, "Oddiy")
+        a = self.create(1001, groups=("-1001",))
+        b = self.create(1001, groups=("-1001", "-1002"))
+        self.cb("botef", a["id"], "groups")
+        self.assertEqual(self.ctx.user_data["dev_action"]["single"], "groups")
+        self.cb("botgadd")
+        self.say("777")
+        self.assertEqual([t["chat_id"] for t in storage.get_bot_ad(a["id"])["targets"]], [-1001, 777])   # darhol saqlandi
+        self.cb("botgrm", -1001)
+        self.assertEqual([t["chat_id"] for t in storage.get_bot_ad(a["id"])["targets"]], [777])
+        self.assertEqual([t["chat_id"] for t in storage.get_bot_ad(b["id"])["targets"]], [-1001, -1002])  # boshqasi o'zgarmadi
+        self.assertEqual(len(storage.get_ads()), 1)                                 # oddiy reklama o'chmadi
+        self.assertEqual(storage.get_ads()[0]["chat_id"], -1001)
+        self.cb("botgdone")
+        self.assertIn("Guruhlar yangilandi", self.screens[-1][0])
+        self.assertNotIn("dev_action", self.ctx.user_data)
+
+    def test_group_pick_errors_are_reported_not_raised(self):
+        self.cb("botnew")
+        self.cb("botacc", 1001)
+        self.say("x")
+        self.say("60")
+        self.say("12:30 - 14:30")
+        self.dialogs_error = RuntimeError("tarmoq")
+        self.cb("botgpick", 0)
+        self.assertIn("olib bo'lmadi", self.screens[-1][0])
+        self.assertEqual(self.ctx.user_data["dev_action"]["step"], "groups")
+
+    def test_group_list_pagination_within_telegram_limits(self):
+        self.cb("botnew")
+        self.cb("botacc", 1001)
+        self.say("x")
+        self.say("60")
+        self.say("12:30 - 14:30")
+        self.cb("botgadd")
+        self.say("\n".join(str(1000 + i) for i in range(bot_ads.MAX_REFS_PER_MESSAGE)))
+        for _ in range(2):
+            self.assertLessEqual(len(self.buttons()), 100)
+            self.assertLessEqual(len(self.screens[-1][0]), 4096)
+            self.cb("botgpg", 1)
+        self.assertEqual(len(self.ctx.user_data["dev_action"]["values"]["targets"]), bot_ads.MAX_REFS_PER_MESSAGE)
 
     def test_confirm_without_session_or_replayed_confirm_creates_nothing(self):
         self.cb("botok")
@@ -752,7 +862,7 @@ class Flow(Base):
         self.ordinary(111, -1001, "A")
         self.ordinary(222, -1003, "C")
         a = self.create(1001, "Birinchi", "60", "12:30 - 14:30")
-        b = self.create(1002, "Ikkinchi", "120", "22:00 - 02:00")
+        b = self.create(1002, "Ikkinchi", "120", "22:00 - 02:00", groups=("-1003",))
         c = self.create(1001, "Uchinchi", "30", "09:00 - 10:00")                    # bir akkauntga yana
         self.assertEqual(len(storage.get_bot_ads()), 3)
         self.assertEqual(len({a["id"], b["id"], c["id"]}), 3)
@@ -776,7 +886,7 @@ class Flow(Base):
         self.cb("botef", a["id"], "account")
         self.cb("botacc", 1002)
         a2 = storage.get_bot_ad(a["id"])
-        self.assertEqual((a2["account_idx"], [t["chat_id"] for t in a2["targets"]]), (1002, [-1003]))
+        self.assertEqual((a2["account_idx"], [t["chat_id"] for t in a2["targets"]]), (1002, [-1001]))  # guruhlar o'zgarmaydi
         # o'chirish — boshqalarga ta'sir qilmaydi
         self.cb("botdel", b["id"])
         self.assertIn(f"dev:botdelyes:{b['id']}", self.buttons())
@@ -793,11 +903,14 @@ class Flow(Base):
         self.cb("botkeep")                                                          # matn qoladi
         self.say("45")                                                              # interval o'zgardi
         self.cb("botkeep")                                                          # vaqt qoladi
+        self.assertEqual(self.ctx.user_data["dev_action"]["step"], "groups")
+        self.cb("botgdone")                                                         # guruhlar o'zgarmaydi
         self.assertEqual(self.ctx.user_data["dev_action"]["step"], "confirm")
         self.cb("botok")
         got = storage.get_bot_ad(a["id"])
         self.assertEqual((got["interval_sec"], got["text"], got["start"], got["end"], got["account_idx"]),
                          (45, "<b>Salom</b>", "12:30", "14:30", 1001))
+        self.assertEqual([t["chat_id"] for t in got["targets"]], [-1001])
         self.assertEqual(len(storage.get_bot_ads()), 1)                             # yangi nusxa yaratilmadi
 
     def test_edit_preserves_last_sent_so_interval_is_not_reset(self):
@@ -879,6 +992,9 @@ class Flow(Base):
         self.say("Salom")
         self.say("60")
         self.say("12:30 - 14:30")
+        self.cb("botgadd")
+        self.say("-1001")
+        self.cb("botgdone")
 
         async def go():
             await bot_ads.handle_dev_callback("botok", ["dev", "botok"], self.admin, self.ctx, self.q, "MENU", "TEXT")
