@@ -1,18 +1,24 @@
 """
 🤖 BOT reklamasi — /developer > 🤖 BOT reklamasi (FAQAT adminlar).
 
-Oqim:
-  1. Admin reklama MATNINI yuboradi.
-  2. Necha daqiqada (1..10) yoki soniyada (1..5) yuborilishi so'raladi.
-  3. Tasdiqlash ekrani: barcha OBUNACHILAR va ularning reklamalaridagi guruhlar ko'rsatiladi
-     (har guruhda obunachi akkauntida ADMIN huquqi bor/yo'qligi bilan).
-  4. Tasdiqlangach shu guruhlarga matn yuboriladi — har guruhga o'sha guruhni qo'shgan
-     OBUNACHINING O'Z AKKAUNTI nomidan (obuna1 guruhlariga obuna1 akkaunti, obuna2 ga obuna2 ...).
-     Birinchi yuborish darhol, keyin har N daqiqada takrorlanadi, admin to'xtatguncha.
+Bir nechta MUSTAQIL reklama (soni cheklanmagan). Har bir reklama alohida ID bilan saqlanadi:
+  akkaunt · matn · yuborish oralig'i (soniya) · kunlik vaqt oynasi (HH:MM–HH:MM, Asia/Tashkent) ·
+  qo'lda to'xtatish holati · taymer holati · oxirgi yuborilgan vaqt · guruhlar.
 
-Guruhlar alohida belgilanmaydi: ular obunachilarning mavjud reklamalaridan (storage ads) olinadi.
-Yuborish usuli 📢 Reklama bilan bir xil (inline + botga o'tish tugmasi), akkaunt guruhda a'zo
-bo'lmasa avtomatik qo'shilish urinadi (ads._resolve_entity).
+Yaratish: 1) akkaunt (dinamik ro'yxat) → 2) matn → 3) interval → 4) faollashish vaqti → 5) tasdiqlash.
+Tasdiqlangandan keyingina saqlanadi va ishga tushadi. Har bosqichda ⬅️ Orqaga / ❌ Bekor qilish bor.
+
+Har kuni avtomatik taymer: oyna boshida reklama faollashadi, oxirida nofaollashadi, ertasi kuni yana
+(yarim tundan o'tadigan 22:00–02:00 ham to'g'ri ishlaydi). Hisob-kitob: bot_ad_schedule.py.
+
+OBUNA USTUVORLIGI: tanlangan akkaunt OBUNA(n) ga tegishli bo'lsa va shu obunaning oddiy 📢 reklamalaridan
+biri FAOL (pauzada emas) bo'lsa — shu akkauntning BOT reklamasi vaqtincha PAUZA bo'ladi; oddiy reklamalar
+to'xtagach (pauza/o'chirish) avtomatik davom etadi, oraliq jadvali buzilmaydi (oxirgi yuborishdan boshlab
+hisoblanadi, "qarz" yuborishlar yo'q). Boshqa obunalar/akkauntlarga ta'sir qilmaydi.
+
+Guruhlar: tanlangan akkauntning oddiy reklamalaridagi guruhlar (reklama yaratilganda saqlab qo'yiladi,
+tahrirlashda "🔄 Guruhlarni yangilash" bilan yangilanadi). Yuborish usuli 📢 Reklama bilan bir xil:
+akkaunt nomidan inline orqali (ads._inline_send), sessiya/ruxsatlar ads._account_client orqali.
 """
 
 import asyncio
@@ -21,482 +27,930 @@ import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
+import bot_ad_schedule as sched
 import config
 import storage
+import telegram_mtproto
 from handlers import ads
 
 logger = logging.getLogger(__name__)
 
-ACTIONS = {"botads", "botnew", "botmin", "botsec", "botok", "botstop"}
-CHECK_TIMEOUT_SEC = 25
-CHECK_CONCURRENCY = 5
-SEND_GAP_SEC = 1.0              # bitta akkauntning ketma-ket yuborishlari orasidagi pauza
-RESTART_FIRST_DELAY_SEC = 60
-MAX_FAILURES = 5                # bitta guruhga ketma-ket shuncha xatodan keyin guruh kampaniyadan chiqariladi
-MAX_SCREEN_LEN = 3800
+ACTIONS = {
+    "botads", "botnew", "botview", "botpause", "botplay", "botedit", "botef", "botall",
+    "botdel", "botdelyes", "botacc", "botint", "botkeep", "botback", "botok",
+}
+# Bu tugmalar "kutilayotgan kiritish" (dev_action) holatini saqlab qoladi (developer.py > on_callback).
+KEEP_STATE_ACTIONS = {"botacc", "botint", "botkeep", "botback", "botok"}
 
-_task: asyncio.Task | None = None
-_failures: dict[tuple, int] = {}   # (campaign_id, account_idx, chat_id) -> ketma-ket xatolar
-_wait_until: dict[int, float] = {}  # account_idx -> FloodWait tugaydigan vaqt (monotonic)
+SEND_GAP_SEC = 1.0              # bitta akkauntning ketma-ket yuborishlari orasidagi pauza
+RESTART_FIRST_DELAY_SEC = 60    # qayta ishga tushgandan keyin birinchi yuborishgacha (maks.)
+MAX_FAILURES = 5                # bitta guruhga ketma-ket shuncha xatodan keyin guruh reklamadan chiqariladi
+PERSIST_EVERY_SEC = 300         # last_sent_ts tashqi saqlashga eng kami shuncha soniyada bir yoziladi
+ERROR_RETRY_SEC = 5.0           # kutilmagan xatodan keyin tsikl qayta urinadi (butun tizim to'xtamaydi)
+PAGE_SIZE = 8
+NAME_LOOKUP_TIMEOUT_SEC = 8.0
+INTERVAL_PRESETS = (30, 60, 120, 300, 600, 1800)
+STEPS = ("account", "text", "interval", "window", "confirm")
+TEXT_STEPS = {"text", "interval", "window"}
+FIELDS = {"account": "Akkaunt", "text": "Matn", "interval": "Interval", "window": "Faollashish vaqti"}
+
+_tasks: dict[str, asyncio.Task] = {}               # ad_id -> fon vazifasi (har reklamaga bittadan)
+_running: set[str] = set()                         # hozir yuborish davri ketayotgan reklamalar (ikki marta yuborilmasin)
+_failures: dict[tuple, int] = {}                   # (ad_id, chat_id) -> ketma-ket xatolar
+_wait_until: dict[int, float] = {}                 # account_idx -> FloodWait tugaydigan vaqt (monotonic)
+_not_before: dict[str, float] = {}                 # ad_id -> eng erta keyingi yuborish (epoch)
+_last_persist: dict[str, float] = {}               # ad_id -> last_sent_ts oxirgi marta saqlangan vaqt
+_account_locks: dict[int, asyncio.Lock] = {}       # bitta akkaunt bir vaqtda bitta reklamani yuboradi
+_locks_loop = None
 
 
 def _esc(value) -> str:
     return ads._esc(value)
 
 
-def _back(cb: str = "dev:botads") -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Orqaga", callback_data=cb)]])
+def _now() -> float:
+    """Hozirgi epoch. Alohida funksiya: testlarda virtual vaqt bilan almashtiriladi."""
+    return time.time()
 
 
-def _main_back() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Orqaga", callback_data="dev:menu")]])
+async def _sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
 
 
 # ============================================================
-# Obunachilar va ularning reklama guruhlari
+# Akkauntlar, guruhlar va obuna ustuvorligi (ma'lumot qatlami)
 # ============================================================
 
-def _owner_label(uid: int) -> str:
-    acc = config.SUBSCRIBER_ACCOUNTS.get(int(uid)) or {}
-    return f"Obuna{acc.get('number', '?')}"
+def account_options() -> list[dict]:
+    """Botda mavjud BARCHA akkauntlar (dinamik; kodda nomlar yozilmagan). Tarmoqsiz.
+
+    idx — reklamada saqlanadigan akkaunt raqami (ads._account_client bilan bir xil ma'noda):
+    adminning 👑 asosiy akkaunti 1 sifatida, boshqa admin akkauntlari o'z raqami bilan,
+    obunachilar client_idx (1000+n) bilan."""
+    options: list[dict] = []
+    primary = telegram_mtproto.primary_index()
+    for acc in telegram_mtproto.accounts():
+        real = int(acc["idx"])
+        if real == primary:
+            stored, tag = 1, f"{real}-akkaunt, asosiy"
+        elif real == 1:
+            continue  # asosiy bo'lmagan 1-akkauntga ads._account_client(1) orqali chiqib bo'lmaydi
+        else:
+            stored, tag = real, f"{real}-akkaunt"
+        options.append({"idx": stored, "real_idx": real, "kind": "admin", "tag": tag})
+    for uid, acc in sorted(config.SUBSCRIBER_ACCOUNTS.items(), key=lambda kv: kv[1]["number"]):
+        idx = int(acc["client_idx"])
+        options.append({"idx": idx, "real_idx": idx, "kind": "obuna", "uid": int(uid),
+                        "tag": f"Obuna{acc['number']}"})
+    return options
 
 
-def subscriber_ads() -> dict[int, list[dict]]:
-    """{obunachi_user_id: [reklamalar]} — faqat OBUNA akkauntlari; reklamasi yo'qlar ham ro'yxatda."""
-    result: dict[int, list[dict]] = {
-        uid: [] for uid in sorted(config.SUBSCRIBER_ACCOUNTS, key=lambda u: config.SUBSCRIBER_ACCOUNTS[u]["number"])
-    }
-    for ad in storage.get_ads():
-        owner = int(ad.get("created_by", 0))
-        if owner in result:
-            result[owner].append(ad)
-    return result
+def option_label(opt: dict) -> str:
+    name = telegram_mtproto.account_name(opt["real_idx"])
+    return f"{name} ({opt['tag']})" if name else opt["tag"]
 
 
-def build_targets(per_owner: dict[int, list[dict]]) -> list[dict]:
-    """Yuboriladigan guruhlar: obunachilarning BARCHA reklamalari (pauzadagilar ham); bir akkaunt+guruh
-    bir marta. Reklamaning o'zi o'zgarmaydi — pauzadagi reklama pauzada qoladi, faqat BOT reklamasi yuboriladi."""
-    targets, seen = [], set()
-    for uid, ad_list in per_owner.items():
-        client_idx = int(config.SUBSCRIBER_ACCOUNTS[uid]["client_idx"])
-        for ad in ad_list:
-            key = (client_idx, int(ad["chat_id"]))
-            if key in seen:
-                continue
-            seen.add(key)
-            targets.append({"owner": uid, "account_idx": client_idx, "chat_id": int(ad["chat_id"]),
-                            "chat_title": ad.get("chat_title") or str(ad["chat_id"]), "ad_id": ad["id"]})
-    return targets
+def account_label(idx) -> str:
+    for opt in account_options():
+        if opt["idx"] == int(idx):
+            return option_label(opt)
+    return f"{idx}-akkaunt (topilmadi)"
 
 
-async def _check_target(sem, ad: dict, client_idx: int) -> dict:
-    """Obunachi akkauntida guruh: a'zomi va admin huquqi bormi. Hech qachon exception ko'tarmaydi."""
-    res = {"member": None, "admin": None, "username": None, "title": None, "error": None}
-    async with sem:
-        try:
-            async def work():
-                client = await ads._account_client(client_idx)
-                entity = await ads._find_entity(client, int(ad["chat_id"]))
-                if entity is None or getattr(entity, "left", False) is True:
-                    res["member"] = False
-                    return
-                res["member"] = True
-                res["username"] = getattr(entity, "username", None)
-                res["title"] = getattr(entity, "title", None)
-                try:
-                    perms = await client.get_permissions(entity, "me")
-                    res["admin"] = bool(getattr(perms, "is_admin", False) or getattr(perms, "is_creator", False))
-                except Exception as exc:
-                    logger.info("🤖 Admin huquqi aniqlanmadi: %s: %s", type(exc).__name__, exc)
-            await asyncio.wait_for(work(), CHECK_TIMEOUT_SEC)
-        except asyncio.TimeoutError:
-            res["error"] = "vaqt tugadi"
-        except Exception as exc:
-            res["error"] = ads.describe_error(exc)
-    return res
+def is_valid_account(idx) -> bool:
+    try:
+        return int(idx) in {o["idx"] for o in account_options()}
+    except (TypeError, ValueError):
+        return False
 
 
-async def inspect_groups(per_owner: dict[int, list[dict]]) -> dict[str, dict]:
-    """{ad_id: tekshiruv natijasi} — parallel (cheklangan)."""
-    sem = asyncio.Semaphore(CHECK_CONCURRENCY)
-    jobs, ids = [], []
-    for uid, ad_list in per_owner.items():
-        idx = int(config.SUBSCRIBER_ACCOUNTS[uid]["client_idx"])
-        for ad in ad_list:
-            ids.append(ad["id"])
-            jobs.append(_check_target(sem, ad, idx))
-    return dict(zip(ids, await asyncio.gather(*jobs)))
+async def _warm_names(options: list[dict]) -> None:
+    """Ismi hali noma'lum akkauntlarning ismini (parallel, vaqt chegarasi bilan) oladi. Xato bo'lsa — jim."""
+    missing = [o for o in options if not telegram_mtproto.account_name(o["real_idx"])]
+    if not missing:
+        return
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*(telegram_mtproto.account_info(o["real_idx"], timeout=NAME_LOOKUP_TIMEOUT_SEC)
+                             for o in missing), return_exceptions=True),
+            NAME_LOOKUP_TIMEOUT_SEC + 2,
+        )
+    except Exception as exc:
+        logger.info("🤖 Akkaunt nomlarini olib bo'lmadi: %s: %s", type(exc).__name__, exc)
 
 
-def _group_line(n: int, ad: dict, info: dict | None) -> str:
-    info = info or {}
-    name = f"@{info['username']}" if info.get("username") else (info.get("title") or ad.get("chat_title") or "—")
-    if info.get("username") and (info.get("title") or ad.get("chat_title")):
-        name += f" ({info.get('title') or ad.get('chat_title')})"
-    if info.get("error"):
-        status = f"⚠️ tekshirib bo'lmadi: {info['error']}"
-    elif info.get("member") is False:
-        status = "➖ akkaunt a'zo emas (yuborishda avtomatik qo'shilishga urinadi)"
-    elif info.get("admin") is True:
-        status = "👮 guruhga admin huquqi bor"
-    elif info.get("admin") is False:
-        status = "🚫 guruhga admin huquqi yo'q"
-    else:
-        status = "❔ admin huquqi noma'lum"
-    if ad.get("paused"):
-        status += "\n    ⏸ o'z reklamasi pauzada (o'z holicha qoladi)"
-    return f"{n}) Guruh <b>{_esc(name)}</b> <code>{ad['chat_id']}</code>\n    {status}"
+def subscriber_uid(idx) -> int | None:
+    """Akkaunt qaysi OBUNA(n) ga tegishli (obunachi bo'lmasa None)."""
+    for uid, acc in config.SUBSCRIBER_ACCOUNTS.items():
+        if int(acc["client_idx"]) == int(idx):
+            return int(uid)
+    return None
 
 
-def groups_report(per_owner: dict[int, list[dict]], info: dict[str, dict]) -> str:
-    if not per_owner:
-        return "<i>Obunachilar topilmadi (OBUNA1, OBUNA2... sozlanmagan).</i>"
-    blocks = []
-    for uid, ad_list in per_owner.items():
-        sub = storage.get_subscription(uid).get("status", "inactive")
-        head = f"👤 <b>{_owner_label(uid)}</b> (<code>{uid}</code>) · obuna: {_esc(sub)}"
-        if not ad_list:
-            blocks.append(head + "\n    <i>Reklamalari yo'q</i>")
+def _owner_account_idxs(uid: int) -> set[int]:
+    """Bitta obunaga tegishli barcha akkaunt raqamlari (qoida shularning barchasiga qo'llanadi)."""
+    return {int(a["client_idx"]) for u, a in config.SUBSCRIBER_ACCOUNTS.items() if int(u) == int(uid)}
+
+
+def ordinary_ads_for_account(idx) -> list[dict]:
+    """Akkauntga tegishli oddiy 📢 reklamalar (har qanday holatda)."""
+    uid = subscriber_uid(idx)
+    all_ads = storage.get_ads()
+    if uid is None:  # admin akkaunti: obunachilarga tegishli bo'lmagan reklamalar
+        return [a for a in all_ads if int(a.get("created_by", 0)) not in config.SUBSCRIBER_ACCOUNTS]
+    owned = _owner_account_idxs(uid)
+    return [a for a in all_ads if int(a.get("created_by", 0)) == uid or int(a.get("account_idx", 1)) in owned]
+
+
+def gate_blockers(ad: dict) -> list[dict]:
+    """OBUNA USTUVORLIGI: shu BOT reklamasi akkauntining obunasida FAOL (pauzada bo'lmagan) oddiy reklamalar.
+    Bo'sh emas bo'lsa — BOT reklamasi pauzada. Faqat OBUNA akkauntlari uchun; boshqa obunalarga tegmaydi."""
+    idx = int(ad.get("account_idx", 1))
+    if subscriber_uid(idx) is None:
+        return []
+    return [a for a in ordinary_ads_for_account(idx) if not a.get("paused")]
+
+
+def account_targets(idx) -> list[dict]:
+    """Akkauntning oddiy reklamalaridagi guruhlar (takrorlarsiz)."""
+    seen, out = set(), []
+    for a in ordinary_ads_for_account(idx):
+        cid = int(a["chat_id"])
+        if cid in seen:
             continue
-        lines = [head, "Reklamalari:"]
-        lines += [_group_line(i, ad, info.get(ad["id"])) for i, ad in enumerate(ad_list, start=1)]
-        blocks.append("\n".join(lines))
-    return "\n\n".join(blocks)
+        seen.add(cid)
+        out.append({"chat_id": cid, "chat_title": str(a.get("chat_title") or cid)[:120]})
+    return out
+
+
+def status_of(ad: dict) -> str:
+    if ad.get("paused"):
+        reason = ad.get("stop_reason")
+        return f"⛔ Avtomatik to'xtatilgan: {_esc(reason)}" if reason else "⏸ Qo'lda to'xtatilgan"
+    if not sched.in_window(ad["start"], ad["end"], sched.now_local(_now())):
+        return f"🕒 Kutmoqda — {ad['start']} da faollashadi"
+    blockers = gate_blockers(ad)
+    if blockers:
+        return f"⏸ Pauza — obunaning oddiy reklamasi faol ({len(blockers)} ta)"
+    return "▶️ Yuborilmoqda"
+
+
+def _status_icon(ad: dict) -> str:
+    return status_of(ad).split(" ", 1)[0]
+
+
+# ============================================================
+# Yuborish va fon rejasi (taymer)
+# ============================================================
+
+def _account_lock(idx: int) -> asyncio.Lock:
+    """Akkaunt bo'yicha qulf (event-loop'ga bog'langan: testlarda har asyncio.run yangi loop)."""
+    global _locks_loop
+    loop = asyncio.get_running_loop()
+    if _locks_loop is not loop:
+        _account_locks.clear()
+        _locks_loop = loop
+    lock = _account_locks.get(idx)
+    if lock is None:
+        lock = _account_locks[idx] = asyncio.Lock()
+    return lock
+
+
+def _may_send(ad_id: str) -> bool:
+    """Yuborishdan oldingi oxirgi tekshiruv: reklama bor, pauzada emas, oyna ichida, obuna reklamasi to'smagan."""
+    ad = storage.get_bot_ad(ad_id)
+    if not ad or ad.get("paused"):
+        return False
+    if not sched.in_window(ad["start"], ad["end"], sched.now_local(_now())):
+        return False
+    return not gate_blockers(ad)
+
+
+async def _notify(application, ad: dict, text: str) -> None:
+    if application is None:
+        return
+    try:
+        await application.bot.send_message(chat_id=ad["created_by"], text=text, parse_mode="HTML")
+    except Exception as exc:
+        logger.info("🤖 Adminni xabardor qilib bo'lmadi: %s: %s", type(exc).__name__, exc)
+
+
+def _title(ad: dict) -> str:
+    return f"{_esc(account_label(ad['account_idx']))} · {ad['start']}–{ad['end']}"
+
+
+async def _auto_stop(application, ad: dict, reason: str) -> None:
+    """Reklamani O'CHIRMAYDI (sozlamalar saqlanadi) — to'xtatib, sababini ko'rsatadi; admin tuzatib ▶️ bosadi."""
+    if storage.update_bot_ad(ad["id"], paused=True, window_active=False, stop_reason=reason) is None:
+        return
+    logger.warning("BOT_AD_AUTO_STOPPED id=%s account=%s sabab=%s", ad["id"], ad.get("account_idx"), reason)
+    await _notify(application, ad, f"⛔ <b>BOT reklamasi to'xtatildi</b> — {_title(ad)}\nSabab: {_esc(reason)}\n"
+                  "Muammoni hal qilgach, /developer → 🤖 BOT reklamasi orqali ▶️ davom ettiring.")
+
+
+async def run_cycle(application, ad_id: str) -> dict | None:
+    """Bitta reklama uchun bitta yuborish davri. Bir reklama bir vaqtda ikki marta ishlamaydi:
+    allaqachon ishlayotgan bo'lsa None qaytadi. Hech qachon exception ko'tarmaydi (CancelledError dan tashqari)."""
+    if ad_id in _running:
+        return None
+    _running.add(ad_id)  # tekshirish va qo'shish orasida await yo'q — asyncio'da bu atomik
+    try:
+        return await _run_cycle(application, ad_id)
+    finally:
+        _running.discard(ad_id)
+
+
+async def _run_cycle(application, ad_id: str) -> dict:
+    report = {"ok": [], "failed": [], "deferred": 0, "attempted": False, "client_error": None}
+    ad = storage.get_bot_ad(ad_id)
+    if not ad or not _may_send(ad_id):
+        return report
+    targets = list(ad.get("targets") or [])
+    if not targets:
+        await _auto_stop(application, ad, "yuboriladigan guruh qolmadi")
+        return report
+    idx = int(ad["account_idx"])
+    ad_key = f"{ads.BOT_AD_PREFIX}{ad_id}"
+    async with _account_lock(idx):
+        wait = _wait_until.get(idx, 0) - time.monotonic()
+        if wait > 0:
+            report["deferred"] = len(targets)
+            _not_before[ad_id] = max(_not_before.get(ad_id, 0.0), _now() + wait)
+            return report
+        try:
+            client = await ads._account_client(idx)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            report["client_error"] = ads.describe_error(exc)
+            logger.error("BOT_AD_CLIENT_FAILED id=%s account=%s %s", ad_id, idx, type(exc).__name__)
+        else:
+            for i, t in enumerate(targets):
+                if not _may_send(ad_id):  # pauza/oyna tugashi/obuna reklamasi/o'chirish — qolganlari yuborilmaydi
+                    break
+                if i:
+                    await _sleep(SEND_GAP_SEC)
+                key = (ad_id, t["chat_id"])
+                report["attempted"] = True
+                try:
+                    entity = await ads._resolve_entity(client, t["chat_id"])
+                    await ads._inline_send(client, entity, ad_key, t["chat_id"])
+                    _failures.pop(key, None)
+                    report["ok"].append(t)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    name = type(exc).__name__
+                    if name in ads._WAIT_ERRORS:
+                        secs = float(getattr(exc, "seconds", None) or 30) + 1
+                        _wait_until[idx] = time.monotonic() + secs
+                        report["deferred"] = len(targets) - i
+                        logger.warning("BOT_AD_RATE_LIMIT id=%s account=%s wait=%.0fs", ad_id, idx, secs)
+                        break
+                    permanent = ads._is_permanent(exc)
+                    if not permanent:
+                        _failures[key] = _failures.get(key, 0) + 1
+                        permanent = _failures[key] >= MAX_FAILURES
+                    report["failed"].append((t, ads.describe_error(exc), permanent, _failures.get(key, 0)))
+                    logger.error("BOT_AD_SEND_FAILED id=%s account=%s chat=%s %s", ad_id, idx, t["chat_id"], name)
+    await _finish_cycle(application, ad, report)
+    return report
+
+
+async def _finish_cycle(application, ad: dict, report: dict) -> None:
+    ad_id, now = ad["id"], _now()
+    floor = 1.0  # bo'sh davr tezkor aylanib ketmasligi uchun
+    if report["ok"]:
+        persist = now - _last_persist.get(ad_id, 0.0) >= PERSIST_EVERY_SEC
+        if storage.update_bot_ad(ad_id, persist=persist, last_sent_ts=now) is not None and persist:
+            _last_persist[ad_id] = now
+    elif report["failed"] or report["client_error"]:
+        floor = float(ad.get("interval_sec") or 1)
+    if report["deferred"]:
+        floor = max(floor, _wait_until.get(int(ad["account_idx"]), 0) - time.monotonic())
+    if not report["ok"]:
+        _not_before[ad_id] = max(_not_before.get(ad_id, 0.0), now + floor)
+
+    removed = {t["chat_id"] for t, _, permanent, _ in report["failed"] if permanent}
+    if removed:
+        fresh = storage.get_bot_ad(ad_id)
+        if fresh is not None:
+            left = [t for t in fresh.get("targets", []) if t["chat_id"] not in removed]
+            storage.update_bot_ad(ad_id, targets=left)
+            for t, why, permanent, _ in report["failed"]:
+                if permanent:
+                    await _notify(application, ad, f"⛔ <b>Guruh BOT reklamasidan chiqarildi</b> — {_title(ad)}\n"
+                                  f"{_esc(t.get('chat_title'))}: {_esc(why)}")
+            if not left:
+                await _auto_stop(application, fresh, "yuboriladigan guruh qolmadi")
+    for t, why, permanent, count in report["failed"]:
+        if not permanent and count == 1:  # xato seriyasining birinchisi haqida bir marta xabar beriladi
+            await _notify(application, ad, f"⚠️ BOT reklamasi yuborilmadi — {_title(ad)}\n"
+                          f"{_esc(t.get('chat_title'))}: {_esc(why)}")
+    if report["client_error"] and _failures.get((ad_id, "client"), 0) == 0:
+        _failures[(ad_id, "client")] = 1
+        await _notify(application, ad, f"⚠️ BOT reklamasi: akkauntga ulanib bo'lmadi — {_title(ad)}\n"
+                      f"{_esc(report['client_error'])}")
+    elif not report["client_error"]:
+        _failures.pop((ad_id, "client"), None)
+    if report["deferred"]:
+        await _notify_flood_once(application, ad)
+
+
+_flood_notified: dict[str, float] = {}
+
+
+async def _notify_flood_once(application, ad: dict) -> None:
+    last = _flood_notified.get(ad["id"], 0.0)
+    if time.monotonic() - last < 600:
+        return
+    _flood_notified[ad["id"]] = time.monotonic()
+    await _notify(application, ad, f"⏳ BOT reklamasi Telegram cheklovi tufayli kechiktirildi — {_title(ad)}. "
+                  "Cheklov tugagach avtomatik davom etadi.")
+
+
+def _sync_window_flag(ad: dict, action: str) -> None:
+    """Taymer holatini (window_active) saqlaydi: faqat o'zgarganda yoziladi (kuniga ikki marta)."""
+    active = action != "outside"
+    if bool(ad.get("window_active")) != active:
+        storage.update_bot_ad(ad["id"], window_active=active)
+        logger.info("BOT_AD_WINDOW %s id=%s account=%s", "OPEN" if active else "CLOSED", ad["id"], ad.get("account_idx"))
+
+
+async def _ad_loop(application, ad_id: str) -> None:
+    me = asyncio.current_task()
+    try:
+        while True:
+            try:
+                ad = storage.get_bot_ad(ad_id)
+                if not ad or ad.get("paused"):
+                    return  # o'chirilgan yoki to'xtatilgan: vazifa tugaydi
+                action, delay = sched.decide(ad, _now(), bool(gate_blockers(ad)), _not_before.get(ad_id, 0.0))
+                _sync_window_flag(ad, action)
+                if action == "send":
+                    if await run_cycle(application, ad_id) is None:
+                        await _sleep(1.0)
+                    else:
+                        await _sleep(0)
+                    continue
+                await _sleep(max(0.05, delay))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # bitta xato butun taymerni o'ldirmasin
+                logger.error("BOT_AD_LOOP_ERROR id=%s %s: %s", ad_id, type(exc).__name__, exc, exc_info=True)
+                await _sleep(ERROR_RETRY_SEC)
+    finally:
+        if _tasks.get(ad_id) is me:
+            _tasks.pop(ad_id, None)
+
+
+def start(application, ad_id: str, not_before: float = 0.0) -> None:
+    """Reklamaning fon vazifasini (qayta) ishga tushiradi; eskisi bo'lsa to'xtatiladi — har reklamaga bitta."""
+    stop_task(ad_id)
+    if not_before:
+        _not_before[ad_id] = not_before
+    else:
+        _not_before.pop(ad_id, None)
+    _tasks[ad_id] = asyncio.create_task(_ad_loop(application, ad_id), name=f"bot-ad-{ad_id}")
+
+
+def stop_task(ad_id: str) -> None:
+    task = _tasks.pop(ad_id, None)
+    if task and not task.done():
+        task.cancel()
+
+
+def _forget(ad_id: str) -> None:
+    _not_before.pop(ad_id, None)
+    _last_persist.pop(ad_id, None)
+    _flood_notified.pop(ad_id, None)
+    for key in [k for k in _failures if k[0] == ad_id]:
+        _failures.pop(key, None)
+
+
+def reschedule(application) -> None:
+    """Bot ishga tushganda (bot.py > _post_init): saqlangan faol reklamalarning jadvali tiklanadi."""
+    count = 0
+    for ad in storage.get_bot_ads():
+        if ad.get("paused"):
+            continue
+        interval = int(ad.get("interval_sec") or 1)
+        start(application, ad["id"], not_before=_now() + min(interval, RESTART_FIRST_DELAY_SEC))
+        count += 1
+    logger.info("🤖 BOT reklamalari qayta rejalashtirildi: %d ta faol (jami %d).", count, len(storage.get_bot_ads()))
+
+
+def pause_ad(ad_id: str) -> dict | None:
+    ad = storage.update_bot_ad(ad_id, paused=True, window_active=False, stop_reason=None)
+    stop_task(ad_id)
+    return ad
+
+
+def resume_ad(application, ad_id: str) -> dict | None:
+    ad = storage.update_bot_ad(ad_id, paused=False, stop_reason=None)
+    if ad:
+        start(application, ad_id)
+    return ad
+
+
+def delete_ad(ad_id: str) -> bool:
+    """O'chirish: fon vazifasi va taymer ham to'xtatiladi; boshqa reklamalarga ta'sir qilmaydi."""
+    stop_task(ad_id)
+    removed = storage.remove_bot_ad(ad_id)
+    _forget(ad_id)
+    return removed
+
+
+def apply_edit(application, ad_id: str, **fields) -> dict | None:
+    """Maydonlarni yangilaydi va (to'xtatilmagan bo'lsa) vazifani yangi sozlama bilan qayta rejalashtiradi.
+    last_sent_ts saqlanadi, shuning uchun tahrir yuborish oralig'ini buzmaydi."""
+    ad = storage.update_bot_ad(ad_id, **fields)
+    if ad and not ad.get("paused"):
+        start(application, ad_id)
+    return ad
+
+
+def create_ad(application, *, account_idx: int, text: str, interval_sec: int, start_hhmm: str, end_hhmm: str,
+              created_by: int, targets: list[dict]) -> dict:
+    ad = storage.add_bot_ad({
+        "account_idx": int(account_idx), "text": text, "interval_sec": int(interval_sec),
+        "start": start_hhmm, "end": end_hhmm, "created_by": int(created_by), "targets": targets,
+        "paused": False, "window_active": False, "last_sent_ts": 0.0,
+    })
+    start(application, ad["id"])
+    return ad
 
 
 # ============================================================
 # Ekranlar
 # ============================================================
 
-def _interval_label(rec: dict) -> str:
-    return ads.interval_label(rec)
-
-
-def prompt_text_screen() -> str:
-    return (
-        "🤖 <b>BOT reklamasi</b> — 1/2\n\n"
-        "Reklama <b>matnini</b> yuboring.\n"
-        "Qalin, kursiv, havola kabi formatlar saqlanadi; matn ostiga botga o'tish tugmasi qo'shiladi.\n\n"
-        "<i>Guruhlarni belgilash shart emas: reklama obunachilarning o'z reklamalaridagi guruhlarga, "
-        "har birining o'z akkaunti nomidan yuboriladi.</i>"
-    )
-
-
-def minutes_prompt_text() -> str:
-    return (
-        "🤖 <b>BOT reklamasi</b> — 2/2\n\n"
-        "Necha daqiqada bir marta yuborilsin?\n"
-        f"• <b>Daqiqa</b>: {ads.MIN_INTERVAL}–{ads.MAX_INTERVAL} (tugma yoki raqam yozing)\n"
-        f"• <b>Soniya</b>: {ads.MIN_SEC}–{ads.MAX_SEC} (\"sek\" tugmasi yoki <code>3s</code> deb yozing)"
-    )
-
-
-def minutes_keyboard() -> InlineKeyboardMarkup:
-    nums = list(range(ads.MIN_INTERVAL, ads.MAX_INTERVAL + 1))
-    rows = [[InlineKeyboardButton(str(n), callback_data=f"dev:botmin:{n}") for n in nums[i:i + 5]]
-            for i in range(0, len(nums), 5)]
-    rows.append([InlineKeyboardButton(f"{n} sek", callback_data=f"dev:botsec:{n}")
-                 for n in range(ads.MIN_SEC, ads.MAX_SEC + 1)])
-    rows.append([InlineKeyboardButton("⬅️ Orqaga", callback_data="dev:botads")])
+def _kb(rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-def confirm_text(pending: dict, report: str) -> str:
-    n = len(pending["targets"])
-    head = (
-        "✅ <b>Tasdiqlang</b> — 🤖 BOT reklamasi\n\n"
-        f"⏱ Interval: <b>{_interval_label(pending)}</b>\n"
-        f"💬 Matn:\n{_esc(ads._preview(pending['text'], 500))}\n\n"
-    )
-    tail = (
-        f"\n\n📨 Jami yuboriladigan guruhlar: <b>{n}</b>\n"
-        "Tasdiqlasangiz, birinchi xabar <b>darhol</b> yuboriladi (har guruhga o'z obunachisining "
-        f"akkaunti nomidan), keyin {_interval_label(pending)} takrorlanadi."
-    )
-    room = MAX_SCREEN_LEN - len(head) - len(tail)
-    if len(report) > room:
-        report = report[:max(0, room - 40)].rstrip() + "\n… <i>(ro'yxat qisqartirildi)</i>"
-        # kesilgan HTML teglarni yopib qo'yamiz
-        for tag in ("b", "code"):
-            if report.count(f"<{tag}>") > report.count(f"</{tag}>"):
-                report = report.replace("\n… <i>", f"</{tag}>\n… <i>", 1)
-    return head + report + tail
+def _btn(label: str, data: str) -> InlineKeyboardButton:
+    return InlineKeyboardButton(label, callback_data=data)
 
 
-def confirm_keyboard(can_send: bool) -> InlineKeyboardMarkup:
+def _back(cb: str = "dev:botads") -> InlineKeyboardMarkup:
+    return _kb([[_btn("⬅️ Orqaga", cb)]])
+
+
+def _ad_summary(ad: dict, preview: int = 60) -> str:
+    return (f"👤 <b>{_esc(account_label(ad['account_idx']))}</b>\n"
+            f"   🕒 {sched.window_label(ad['start'], ad['end'])} · ⏱ {sched.interval_label(ad['interval_sec'])}\n"
+            f"   {status_of(ad)}\n"
+            f"   💬 {_esc(ads._preview(ad['text'], preview))}")
+
+
+def list_screen(page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    all_ads = storage.get_bot_ads()
+    pages = max(1, -(-len(all_ads) // PAGE_SIZE))
+    page = min(max(0, page), pages - 1)
+    chunk = all_ads[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]
+    lines = ["🤖 <b>BOT reklamasi</b>", f"<i>Vaqt zonasi: {sched.TZ_NAME}. Reklamalar soni cheklanmagan.</i>\n"]
+    if not all_ads:
+        lines.append("<i>Hozircha reklama yo'q. ➕ tugmasi bilan yarating.</i>")
+    else:
+        lines.append(f"Reklamalar: <b>{len(all_ads)}</b>" + (f" · sahifa {page + 1}/{pages}" if pages > 1 else "") + "\n")
+        for n, ad in enumerate(chunk, start=page * PAGE_SIZE + 1):
+            lines.append(f"{n}. {_ad_summary(ad)}")
     rows = []
-    if can_send:
-        rows.append([InlineKeyboardButton("✅ Tasdiqlash va yuborish", callback_data="dev:botok")])
-    rows.append([InlineKeyboardButton("❌ Bekor qilish", callback_data="dev:botads")])
-    return InlineKeyboardMarkup(rows)
+    for n, ad in enumerate(chunk, start=page * PAGE_SIZE + 1):
+        label = f"{_status_icon(ad)} {n}. {account_label(ad['account_idx'])} · {ad['start']}–{ad['end']}"
+        rows.append([_btn(label[:60], f"dev:botview:{ad['id']}")])
+    if pages > 1:
+        nav = []
+        if page > 0:
+            nav.append(_btn("◀️", f"dev:botads:{page - 1}"))
+        if page < pages - 1:
+            nav.append(_btn("▶️", f"dev:botads:{page + 1}"))
+        rows.append(nav)
+    rows.append([_btn("➕ Yangi reklama qo'shish", "dev:botnew")])
+    rows.append([_btn("🔄 Yangilash", f"dev:botads:{page}")])
+    rows.append([_btn("⬅️ Orqaga", "dev:menu")])
+    return "\n".join(lines), _kb(rows)
 
 
-def status_text(camp: dict) -> str:
-    by_owner: dict[int, list[str]] = {}
-    for t in camp.get("targets", []):
-        by_owner.setdefault(int(t["owner"]), []).append(t.get("chat_title") or str(t["chat_id"]))
-    lines = [
-        "🤖 <b>BOT reklamasi</b> — ▶️ ishlayapti\n",
-        f"⏱ Interval: <b>{_interval_label(camp)}</b>",
-        f"💬 Matn:\n{_esc(ads._preview(camp['text'], 400))}\n",
-        f"📨 Guruhlar: <b>{len(camp.get('targets', []))}</b>",
-    ]
-    for uid, titles in by_owner.items():
-        lines.append(f"👤 <b>{_owner_label(uid)}</b>: " + ", ".join(_esc(t) for t in titles[:15])
-                     + (f" …(+{len(titles) - 15})" if len(titles) > 15 else ""))
-    return "\n".join(lines)
+def _targets_block(ad: dict) -> str:
+    titles = [t.get("chat_title") or str(t["chat_id"]) for t in ad.get("targets", [])]
+    shown = ", ".join(_esc(t) for t in titles[:15]) + (f" …(+{len(titles) - 15})" if len(titles) > 15 else "")
+    return f"📨 Guruhlar: <b>{len(titles)}</b>" + (f"\n   {shown}" if titles else "")
 
 
-def status_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🛑 To'xtatish", callback_data="dev:botstop")],
-        [InlineKeyboardButton("➕ Yangi reklama", callback_data="dev:botnew")],
-        [InlineKeyboardButton("⬅️ Orqaga", callback_data="dev:menu")],
+def view_screen(ad: dict) -> tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "🤖 <b>BOT reklamasi</b>\n\n"
+        f"🆔 <code>{ad['id']}</code>\n"
+        f"👤 Akkaunt: <b>{_esc(account_label(ad['account_idx']))}</b> (<code>{ad['account_idx']}</code>)\n"
+        f"🕒 Faol vaqt: <b>{sched.window_label(ad['start'], ad['end'])}</b> ({sched.TZ_NAME}, har kuni)\n"
+        f"⏱ Interval: <b>{sched.interval_label(ad['interval_sec'])}</b>\n"
+        f"📶 Holat: <b>{status_of(ad)}</b>\n"
+        f"📤 Oxirgi yuborilgan: <b>{sched.format_ts(ad.get('last_sent_ts'))}</b>\n"
+        f"{_targets_block(ad)}\n\n"
+        f"💬 Matn:\n{_esc(ads._preview(ad['text'], 700))}"
+    )
+    toggle = (_btn("▶️ Davom ettirish", f"dev:botplay:{ad['id']}") if ad.get("paused")
+              else _btn("⏸ Vaqtincha to'xtatish", f"dev:botpause:{ad['id']}"))
+    return text, _kb([
+        [toggle],
+        [_btn("✏️ Tahrirlash", f"dev:botedit:{ad['id']}")],
+        [_btn("🗑 O'chirish", f"dev:botdel:{ad['id']}")],
+        [_btn("🔄 Yangilash", f"dev:botview:{ad['id']}"), _btn("⬅️ Orqaga", "dev:botads")],
     ])
 
 
-# ============================================================
-# Yuborish va fon rejasi
-# ============================================================
-
-async def _notify(application, camp: dict, text: str) -> None:
-    try:
-        await application.bot.send_message(chat_id=camp["created_by"], text=text, parse_mode="HTML")
-    except Exception as exc:
-        logger.info("🤖 Adminni xabardor qilib bo'lmadi: %s: %s", type(exc).__name__, exc)
-
-
-async def _send_account(camp: dict, idx: int, targets: list[dict], report: dict) -> None:
-    """Bitta akkaunt o'z guruhlariga ketma-ket yuboradi. Hech qachon exception ko'tarmaydi."""
-    cid = camp["id"]
-    ad_key = f"{ads.BOT_AD_PREFIX}{cid}"
-    wait = _wait_until.get(idx, 0) - time.monotonic()
-    if wait > 0:
-        report["deferred"] += len(targets)
-        return
-    try:
-        client = await ads._account_client(idx)
-    except Exception as exc:
-        for t in targets:
-            report["failed"].append((t, ads.describe_error(exc), ads._is_permanent(exc)))
-        return
-    for i, t in enumerate(targets):
-        if i:
-            await asyncio.sleep(SEND_GAP_SEC)
-        key = (cid, idx, t["chat_id"])
-        try:
-            entity = await ads._resolve_entity(client, t["chat_id"])
-            await ads._inline_send(client, entity, ad_key, t["chat_id"])
-            _failures.pop(key, None)
-            report["ok"].append(t)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            name = type(exc).__name__
-            if name in ads._WAIT_ERRORS:
-                secs = float(getattr(exc, "seconds", None) or 30) + 1
-                _wait_until[idx] = time.monotonic() + secs
-                report["deferred"] += len(targets) - i
-                logger.warning("BOT_AD_RATE_LIMIT account=%s wait=%.0fs", idx, secs)
-                return
-            permanent = ads._is_permanent(exc)
-            if not permanent:
-                _failures[key] = _failures.get(key, 0) + 1
-                permanent = _failures[key] >= MAX_FAILURES
-            report["failed"].append((t, ads.describe_error(exc), permanent))
-            logger.error("BOT_AD_SEND_FAILED camp=%s account=%s chat=%s %s: %s", cid, idx, t["chat_id"], name, exc)
+def edit_screen(ad: dict, note: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    i = ad["id"]
+    text = (note + "\n\n" if note else "") + "✏️ <b>Tahrirlash</b> — nimani o'zgartirmoqchisiz?\n\n" + _ad_summary(ad, 120)
+    return text, _kb([
+        [_btn("👤 Akkaunt", f"dev:botef:{i}:account"), _btn("💬 Matn", f"dev:botef:{i}:text")],
+        [_btn("⏱ Interval", f"dev:botef:{i}:interval"), _btn("🕒 Vaqt", f"dev:botef:{i}:window")],
+        [_btn("🔄 Guruhlarni yangilash", f"dev:botef:{i}:groups")],
+        [_btn("🔁 Hammasini qayta kiritish", f"dev:botall:{i}")],
+        [_btn("⬅️ Orqaga", f"dev:botview:{i}")],
+    ])
 
 
-async def run_cycle(application, camp: dict) -> dict:
-    """Bir davr: har akkaunt o'z guruhlariga PARALLEL (akkauntlar orasida), akkaunt ichida ketma-ket."""
-    report = {"ok": [], "failed": [], "deferred": 0}
-    groups: dict[int, list[dict]] = {}
-    for t in camp.get("targets", []):
-        groups.setdefault(int(t["account_idx"]), []).append(t)
-    await asyncio.gather(*(_send_account(camp, idx, ts, report) for idx, ts in groups.items()))
-    return report
+# ----- bosqichli oqim (yaratish / hammasini tahrirlash / bitta maydonni tahrirlash) -----
+
+def _new_pending(mode: str, ad: dict | None = None, single: str | None = None) -> dict:
+    values = {}
+    if ad:
+        values = {"account_idx": ad["account_idx"], "text": ad["text"], "interval_sec": ad["interval_sec"],
+                  "start": ad["start"], "end": ad["end"]}
+    return {"type": "bot_wiz", "mode": mode, "ad_id": ad["id"] if ad else None, "single": single,
+            "step": single or "account", "values": values}
 
 
-def _cycle_text(camp: dict, report: dict, first: bool) -> str:
-    total = len(report["ok"]) + len(report["failed"]) + report["deferred"]
-    lines = []
-    if first:
-        lines.append(f"🤖 <b>BOT reklamasi yuborildi</b>: {len(report['ok'])}/{total} guruh.")
-    for t, why, permanent in report["failed"]:
-        mark = "⛔ chiqarildi" if permanent else "⚠️"
-        lines.append(f"{mark} {_owner_label(t['owner'])} · {_esc(t.get('chat_title'))}: {_esc(why)}")
-    if report["deferred"]:
-        lines.append(f"⏳ {report['deferred']} ta guruh Telegram cheklovi tufayli keyingi davrga qoldi.")
+def _nav_row(pending: dict, step: str) -> list:
+    if pending.get("single"):
+        return [_btn("⬅️ Orqaga", f"dev:botedit:{pending['ad_id']}")]
+    cancel_cb = f"dev:botview:{pending['ad_id']}" if pending["mode"] == "edit" else "dev:botads"
+    row = [_btn("❌ Bekor qilish", cancel_cb)]
+    if step != "account":
+        row.insert(0, _btn("⬅️ Orqaga", "dev:botback"))
+    return row
+
+
+def _step_title(pending: dict, step: str) -> str:
+    if pending.get("single"):
+        return f"✏️ <b>{FIELDS[pending['single']]}ni o'zgartirish</b>"
+    n = STEPS.index(step) + 1
+    head = "➕ <b>Yangi BOT reklamasi</b>" if pending["mode"] == "new" else "✏️ <b>Reklamani qayta kiritish</b>"
+    return f"{head} — {n}/{len(STEPS)}"
+
+
+def _keep_row(pending: dict) -> list:
+    if pending["mode"] == "edit" and not pending.get("single"):
+        return [[_btn("⏭ Hozirgisi qoladi", "dev:botkeep")]]
+    return []
+
+
+def confirm_text(pending: dict) -> str:
+    v = pending["values"]
+    targets = pending.get("targets") or account_targets(v["account_idx"])
+    lines = [
+        _step_title(pending, "confirm"), "",
+        "Barcha sozlamalarni tekshiring:\n",
+        f"👤 Akkaunt: <b>{_esc(account_label(v['account_idx']))}</b>",
+        f"💬 Matn:\n{_esc(ads._preview(v['text'], 500))}\n",
+        f"⏱ Yuborish oralig'i: <b>{sched.interval_label(v['interval_sec'])}</b>",
+        f"🕒 Boshlanish: <b>{v['start']}</b>",
+        f"🕓 Tugash: <b>{v['end']}</b>" + (" <i>(yarim tundan o'tadi)</i>" if v["start"] > v["end"] else ""),
+        f"🌍 Vaqt zonasi: {sched.TZ_NAME} · har kuni takrorlanadi",
+        f"📨 Guruhlar: <b>{len(targets)}</b>",
+    ]
+    uid = subscriber_uid(v["account_idx"])
+    if uid is not None:
+        lines.append("\nℹ️ <i>Bu akkaunt obunaga tegishli: obunaning oddiy reklamasi faol bo'lsa, BOT reklamasi "
+                     "avtomatik pauzada turadi va oddiy reklama tugagach davom etadi.</i>")
+    lines.append("\nTasdiqlasangiz saqlanadi va ishga tushadi.")
     return "\n".join(lines)
 
 
-async def _loop(application, cid: str, first_delay: float):
-    delay, first = first_delay, True
-    while True:
-        await asyncio.sleep(max(0.0, delay))
-        camp = storage.get_bot_ad()
-        if not camp or camp.get("id") != cid:
-            return
-        report = await run_cycle(application, camp)
-        removed = {(t["account_idx"], t["chat_id"]) for t, _, permanent in report["failed"] if permanent}
-        if removed:
-            targets = [t for t in camp["targets"] if (t["account_idx"], t["chat_id"]) not in removed]
-            camp = storage.update_bot_ad(targets=targets) or camp
-        text = _cycle_text(camp, report, first)
-        if text and (first or report["failed"] or report["deferred"]):
-            await _notify(application, camp, text)
-        if removed and not camp.get("targets"):
-            storage.clear_bot_ad()
-            await _notify(application, camp, "⛔ <b>BOT reklamasi to'xtatildi</b>: yuboriladigan guruh qolmadi.")
-            return
-        first = False
-        delay = ads.interval_seconds(camp)
-
-
-def start(application, camp: dict, first_delay: float = 0) -> None:
-    global _task
-    stop_task()
-    _task = asyncio.create_task(_loop(application, camp["id"], first_delay))
-
-
-def stop_task() -> None:
-    global _task
-    if _task and not _task.done():
-        _task.cancel()
-    _task = None
-
-
-def reschedule(application) -> None:
-    """Bot ishga tushganda (post_init): saqlangan kampaniya tiklanadi."""
-    camp = storage.get_bot_ad()
-    if camp:
-        start(application, camp, first_delay=min(ads.interval_seconds(camp), RESTART_FIRST_DELAY_SEC))
-        logger.info("🤖 BOT reklamasi qayta rejalashtirildi: %d guruh.", len(camp.get("targets", [])))
+async def _step_screen(pending: dict, note: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    step, v = pending["step"], pending["values"]
+    head = (note + "\n\n" if note else "") + _step_title(pending, step) + "\n\n"
+    nav = _nav_row(pending, step)
+    if step == "account":
+        options = account_options()
+        await _warm_names(options)
+        if not options:
+            return head + "⚠️ Hech qanday akkaunt sozlanmagan.", _kb([nav])
+        rows = [[_btn(f"{n}. {option_label(o)}", f"dev:botacc:{o['idx']}")] for n, o in enumerate(options, start=1)]
+        return head + "Qaysi akkaunt nomidan reklama yuborilsin?", _kb(rows + _keep_row(pending) + [nav])
+    if step == "text":
+        return (head + "Reklama <b>matnini</b> yuboring.\nQalin, kursiv, havola kabi Telegram formatlari saqlanadi; "
+                "matn ostiga botga o'tish tugmasi qo'shiladi.", _kb(_keep_row(pending) + [nav]))
+    if step == "interval":
+        presets = [_btn(f"{s} sek" if s < 120 else f"{s // 60} daq", f"dev:botint:{s}") for s in INTERVAL_PRESETS]
+        rows = [presets[i:i + 3] for i in range(0, len(presets), 3)]
+        return (head + "Reklama necha <b>soniyada</b> bir marta yuborilsin?\nMasalan: <code>60</code> "
+                "(yoki <code>2m</code> — 2 daqiqa). 0 va manfiy qiymatlar qabul qilinmaydi.",
+                _kb(rows + _keep_row(pending) + [nav]))
+    if step == "window":
+        return (head + "Reklama <b>faol bo'ladigan vaqt</b> (har kuni, 24 soatlik format, Toshkent vaqti):\n"
+                "<code>12:30 - 14:30</code>\nYarim tundan o'tishi mumkin: <code>22:00 - 02:00</code>",
+                _kb(_keep_row(pending) + [nav]))
+    ok_label = "✅ Tasdiqlash va ishga tushirish" if pending["mode"] == "new" else "✅ Tasdiqlash va saqlash"
+    return confirm_text(pending), _kb([[_btn(ok_label, "dev:botok")], nav])
 
 
 # ============================================================
 # /developer ga ulanish
 # ============================================================
 
-async def _preview(context, edit_fn, base: dict):
-    """Obunachilar/guruhlar tekshiruvi va tasdiqlash ekrani. edit_fn(text, markup)."""
-    await edit_fn("🔎 Obunachilar va guruhlar tekshirilmoqda...", _back())
-    per_owner = subscriber_ads()
-    info = await inspect_groups(per_owner)
-    targets = build_targets(per_owner)
-    pending = {**base, "type": "bot_confirm", "targets": targets}
+def _is_admin(update) -> bool:
+    user = getattr(update, "effective_user", None)
+    return bool(user and user.id in config.ADMIN_IDS)
+
+
+def _pending(context, step: str | None = None) -> dict | None:
+    pending = context.user_data.get("dev_action") or {}
+    if pending.get("type") != "bot_wiz" or (step and pending.get("step") != step):
+        return None
+    return pending
+
+
+async def _show_step(step: str, pending: dict, context, edit, states, note: str = ""):
+    pending["step"] = step
+    if step == "confirm":  # akkaunt o'zgarmagan bo'lsa saqlangan guruhlar, aks holda akkauntning hozirgi guruhlari
+        existing = storage.get_bot_ad(pending["ad_id"]) if pending.get("ad_id") else None
+        idx = pending["values"]["account_idx"]
+        keep = existing and int(existing["account_idx"]) == int(idx) and existing.get("targets")
+        pending["targets"] = existing["targets"] if keep else account_targets(idx)
     context.user_data["dev_action"] = pending
-    report = groups_report(per_owner, info)
-    if not targets:
-        report += "\n\n⚠️ <b>Yuboriladigan guruh yo'q</b> — obunachilar hali reklama qo'shmagan."
-    await edit_fn(confirm_text(pending, report), confirm_keyboard(bool(targets)))
+    text, kb = await _step_screen(pending, note)
+    await edit(text, kb)
+    return states[1] if step in TEXT_STEPS else states[0]
+
+
+async def _after_value(pending: dict, field: str, value_fields: dict, context, edit, states):
+    """Qiymat qabul qilingach: bitta maydon tahririda — darhol saqlash; aks holda — keyingi bosqich."""
+    if pending.get("single"):
+        return await _commit_single(pending, field, value_fields, context, edit, states)
+    pending["values"].update(value_fields)
+    step = STEPS[STEPS.index(pending["step"]) + 1]
+    return await _show_step(step, pending, context, edit, states)
+
+
+async def _commit_single(pending: dict, field: str, value_fields: dict, context, edit, states):
+    ad_id = pending["ad_id"]
+    ad = storage.get_bot_ad(ad_id)
+    context.user_data.pop("dev_action", None)
+    if not ad:
+        await edit("⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).", _back())
+        return states[0]
+    fields = dict(value_fields)
+    if field == "account":
+        fields["targets"] = account_targets(fields["account_idx"])
+    ad = apply_edit(context.application, ad_id, **fields)
+    text, kb = edit_screen(ad, f"✅ {FIELDS[field]} yangilandi.")
+    await edit(text, kb)
+    return states[0]
+
+
+def _account_has_targets(pending: dict, idx: int) -> bool:
+    if account_targets(idx):
+        return True
+    ad = storage.get_bot_ad(pending["ad_id"]) if pending.get("ad_id") else None
+    return bool(ad and ad.get("targets") and int(ad["account_idx"]) == int(idx))
+
+
+NO_TARGETS = ("⚠️ Bu akkauntda oddiy 📢 reklama guruhlari yo'q — BOT reklamasi yuboradigan guruh topilmadi. "
+              "Avval 📢 Reklama orqali guruh qo'shing yoki boshqa akkauntni tanlang.")
+SESSION_LOST = "⚠️ Sessiya topilmadi (allaqachon tasdiqlangan yoki bekor qilingan bo'lishi mumkin)."
 
 
 async def handle_dev_callback(action, parts, update, context, query, DEV_MENU, DEV_WAIT_TEXT):
     from handlers import developer as dev
-    edit = dev._safe_edit_query
+    states = (DEV_MENU, DEV_WAIT_TEXT)
 
-    if action in ("botads", "botnew"):
-        context.user_data.pop("dev_action", None)
-        camp = storage.get_bot_ad()
-        if action == "botads" and camp:
-            await edit(query, status_text(camp), reply_markup=status_keyboard(), parse_mode="HTML")
-            return DEV_MENU
-        context.user_data["dev_action"] = {"type": "bot_text"}
-        await edit(query, prompt_text_screen(), reply_markup=_main_back() if action == "botads" else _back(),
-                   parse_mode="HTML")
-        return DEV_WAIT_TEXT
+    async def edit(text, markup):
+        await dev._safe_edit_query(query, text, reply_markup=markup, parse_mode="HTML")
 
-    if action in ("botmin", "botsec"):
-        unit = "sec" if action == "botsec" else "min"
-        lo, hi = (ads.MIN_SEC, ads.MAX_SEC) if unit == "sec" else (ads.MIN_INTERVAL, ads.MAX_INTERVAL)
-        pending = context.user_data.get("dev_action") or {}
-        if pending.get("type") != "bot_minutes":
-            await edit(query, "⚠️ Sessiya topilmadi. Qaytadan boshlang.\n\n" + prompt_text_screen(),
-                       reply_markup=_main_back(), parse_mode="HTML")
-            context.user_data["dev_action"] = {"type": "bot_text"}
-            return DEV_WAIT_TEXT
-        try:
-            n = int(parts[2])
-        except (IndexError, ValueError):
-            n = 0
-        if not (lo <= n <= hi):
-            await edit(query, "⚠️ Qiymat noto'g'ri.\n\n" + minutes_prompt_text(),
-                       reply_markup=minutes_keyboard(), parse_mode="HTML")
-            return DEV_WAIT_TEXT
-        base = {"text": pending["text"], **ads.interval_fields(unit, n)}
-
-        async def edit_fn(text, markup):
-            await edit(query, text, reply_markup=markup, parse_mode="HTML")
-        await _preview(context, edit_fn, base)
+    if not _is_admin(update):  # qo'shimcha himoya: oddiy foydalanuvchi/obunachi bu bo'limga kira olmaydi
+        await edit("🚫 Ruxsat yo'q.", None)
         return DEV_MENU
+
+    def arg(i: int) -> str:
+        return parts[i] if len(parts) > i else ""
+
+    async def missing():
+        await edit("⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).", _back())
+        return DEV_MENU
+
+    # ---------- ro'yxat ----------
+    if action == "botads":
+        context.user_data.pop("dev_action", None)
+        try:
+            page = int(arg(2) or 0)
+        except ValueError:
+            page = 0
+        text, kb = list_screen(page)
+        await edit(text, kb)
+        return DEV_MENU
+
+    # ---------- yaratish / qayta kiritish ----------
+    if action == "botnew":
+        return await _show_step("account", _new_pending("new"), context, edit, states)
+
+    if action == "botall":
+        ad = storage.get_bot_ad(arg(2))
+        if not ad:
+            return await missing()
+        return await _show_step("account", _new_pending("edit", ad), context, edit, states)
+
+    if action == "botacc":
+        pending = _pending(context, "account")
+        if not pending:
+            await edit(SESSION_LOST, _back())
+            return DEV_MENU
+        try:
+            idx = int(arg(2))
+        except ValueError:
+            idx = -1
+        if not is_valid_account(idx):
+            return await _show_step("account", pending, context, edit, states, "⚠️ Noto'g'ri akkaunt tanlandi.")
+        if not _account_has_targets(pending, idx):
+            return await _show_step("account", pending, context, edit, states, NO_TARGETS)
+        return await _after_value(pending, "account", {"account_idx": idx}, context, edit, states)
+
+    if action == "botint":
+        pending = _pending(context, "interval")
+        if not pending:
+            await edit(SESSION_LOST, _back())
+            return DEV_MENU
+        seconds = sched.parse_interval(arg(2))
+        if seconds is None:
+            return await _show_step("interval", pending, context, edit, states, "⚠️ Interval noto'g'ri.")
+        return await _after_value(pending, "interval", {"interval_sec": seconds}, context, edit, states)
+
+    if action == "botkeep":
+        pending = _pending(context)
+        if (not pending or pending.get("mode") != "edit" or pending.get("single")
+                or pending.get("step") not in STEPS[:-1]):
+            await edit(SESSION_LOST, _back())
+            return DEV_MENU
+        step = STEPS[STEPS.index(pending["step"]) + 1]
+        return await _show_step(step, pending, context, edit, states)
+
+    if action == "botback":
+        pending = _pending(context)
+        if not pending or pending.get("single") or pending.get("step") not in STEPS[1:]:
+            await edit(SESSION_LOST, _back())
+            return DEV_MENU
+        return await _show_step(STEPS[STEPS.index(pending["step"]) - 1], pending, context, edit, states)
 
     if action == "botok":
         pending = context.user_data.pop("dev_action", None) or {}
-        if pending.get("type") != "bot_confirm" or not pending.get("targets"):
-            await edit(query, "⚠️ Sessiya topilmadi (allaqachon tasdiqlangan bo'lishi mumkin).",
-                       reply_markup=_main_back(), parse_mode="HTML")
+        if pending.get("type") != "bot_wiz" or pending.get("step") != "confirm" or pending.get("single"):
+            await edit(SESSION_LOST, _back())
             return DEV_MENU
-        stop_task()
-        camp = storage.set_bot_ad({
-            "text": pending["text"], "interval_min": pending["interval_min"],
-            "interval_sec": pending.get("interval_sec"), "targets": pending["targets"],
-            "created_by": int(update.effective_user.id), "created_ts": time.time(),
-        })
-        _failures.clear()
-        _wait_until.clear()
-        start(context.application, camp, first_delay=0)
-        await edit(query,
-                   f"🚀 <b>BOT reklamasi boshlandi.</b>\n\n📨 Guruhlar: <b>{len(camp['targets'])}</b> · "
-                   f"⏱ {_interval_label(camp)}\nBirinchi xabar hozir yuborilmoqda, natija alohida xabarda keladi.",
-                   reply_markup=status_keyboard(), parse_mode="HTML")
-        return DEV_MENU
+        return await _confirm(pending, update, context, edit, states)
 
-    if action == "botstop":
-        stop_task()
-        had = storage.clear_bot_ad()
-        await edit(query, "🛑 BOT reklamasi to'xtatildi." if had else "ℹ️ Faol BOT reklamasi yo'q.",
-                   reply_markup=_main_back(), parse_mode="HTML")
+    # ---------- bitta reklama ----------
+    if action in ("botview", "botpause", "botplay", "botedit", "botef", "botdel", "botdelyes"):
+        ad = storage.get_bot_ad(arg(2))
+        if not ad:
+            return await missing()
+
+        if action == "botview":
+            text, kb = view_screen(ad)
+            await edit(text, kb)
+            return DEV_MENU
+
+        if action in ("botpause", "botplay"):
+            if action == "botpause":
+                ad, note = pause_ad(ad["id"]), "⏸ Reklama vaqtincha to'xtatildi."
+            else:
+                ad, note = resume_ad(context.application, ad["id"]), "▶️ Reklama davom ettirildi."
+            if not ad:
+                return await missing()
+            text, kb = view_screen(ad)
+            await edit(note + "\n\n" + text, kb)
+            return DEV_MENU
+
+        if action == "botedit":
+            text, kb = edit_screen(ad)
+            await edit(text, kb)
+            return DEV_MENU
+
+        if action == "botef":
+            field = arg(3)
+            if field == "groups":
+                targets = account_targets(ad["account_idx"])
+                if not targets:
+                    text, kb = edit_screen(ad, NO_TARGETS)
+                else:
+                    ad = apply_edit(context.application, ad["id"], targets=targets)
+                    text, kb = edit_screen(ad, f"✅ Guruhlar yangilandi: {len(targets)} ta.")
+                await edit(text, kb)
+                return DEV_MENU
+            if field not in FIELDS:
+                return await missing()
+            return await _show_step(field, _new_pending("edit", ad, single=field), context, edit, states)
+
+        if action == "botdel":
+            await edit("🗑 <b>Reklamani o'chirish</b>\n\n" + _ad_summary(ad, 120) +
+                       "\n\nReklama va uning taymeri butunlay o'chiriladi. Boshqa reklamalarga ta'sir qilmaydi. Davom etasizmi?",
+                       _kb([[_btn("⚠️ Ha, o'chirish", f"dev:botdelyes:{ad['id']}")],
+                            [_btn("⬅️ Bekor qilish", f"dev:botview:{ad['id']}")]]))
+            return DEV_MENU
+
+        delete_ad(ad["id"])  # botdelyes
+        text, kb = list_screen(0)
+        await edit("✅ Reklama o'chirildi.\n\n" + text, kb)
         return DEV_MENU
 
     return DEV_MENU
+
+
+def _validate_values(v: dict) -> str | None:
+    """Saqlashdan oldingi oxirgi tekshiruv: noto'g'ri vaqt/interval/akkaunt hech qachon saqlanmaydi."""
+    if not is_valid_account(v.get("account_idx")):
+        return "Akkaunt topilmadi."
+    text = ads._plain(v.get("text") or "").strip()
+    if not text or len(text) > ads.MAX_TEXT_LEN:
+        return "Matn bo'sh yoki juda uzun."
+    interval = v.get("interval_sec")
+    if not isinstance(interval, int) or not sched.MIN_INTERVAL_SEC <= interval <= sched.MAX_INTERVAL_SEC:
+        return "Interval noto'g'ri."
+    if not sched.valid_window(v.get("start"), v.get("end")):
+        return "Faollashish vaqti noto'g'ri."
+    return None
+
+
+async def _confirm(pending: dict, update, context, edit, states):
+    v = pending["values"]
+    error = _validate_values(v)
+    if error:
+        await edit(f"❌ <b>Saqlanmadi.</b> {_esc(error)}", _back())
+        return states[0]
+    if pending["mode"] == "new":
+        targets = account_targets(v["account_idx"])
+        if not targets:
+            await edit(NO_TARGETS, _back())
+            return states[0]
+        ad = create_ad(context.application, account_idx=v["account_idx"], text=v["text"],
+                       interval_sec=v["interval_sec"], start_hhmm=v["start"], end_hhmm=v["end"],
+                       created_by=int(update.effective_user.id), targets=targets)
+        note = "🚀 <b>BOT reklamasi saqlandi va ishga tushdi.</b>"
+    else:
+        fields = {"account_idx": v["account_idx"], "text": v["text"], "interval_sec": v["interval_sec"],
+                  "start": v["start"], "end": v["end"]}
+        existing = storage.get_bot_ad(pending["ad_id"])
+        if existing and int(existing["account_idx"]) != int(v["account_idx"]):
+            fields["targets"] = account_targets(v["account_idx"])
+        ad = apply_edit(context.application, pending["ad_id"], **fields)
+        if not ad:
+            await edit("⚠️ Bu reklama topilmadi (o'chirilgan bo'lishi mumkin).", _back())
+            return states[0]
+        note = "✅ <b>Reklama yangilandi.</b>"
+    text, kb = view_screen(ad)
+    await edit(note + "\n\n" + text, kb)
+    return states[0]
 
 
 async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
     from handlers import developer as dev
-    kind = action.get("type")
-    message = update.message
-    raw = ads._msg_text(message)
-
-    if kind == "bot_text":
-        if not raw:
-            await dev._edit_menu(context, "⚠️ Iltimos, reklama matnini yuboring.\n\n" + prompt_text_screen(), _back())
-            context.user_data["dev_action"] = action
-            return DEV_WAIT_TEXT
-        if len(raw) > ads.MAX_TEXT_LEN:
-            await dev._edit_menu(
-                context, f"⚠️ Matn juda uzun ({len(raw)} belgi). Chegara — {ads.MAX_TEXT_LEN}.\n\n"
-                + prompt_text_screen(), _back())
-            context.user_data["dev_action"] = action
-            return DEV_WAIT_TEXT
-        context.user_data["dev_action"] = {"type": "bot_minutes", "text": ads._msg_html(message) or raw}
-        await dev._edit_menu(context, minutes_prompt_text(), minutes_keyboard())
-        return DEV_WAIT_TEXT
-
-    if kind == "bot_minutes":
-        parsed = ads.parse_interval(raw)
-        if not parsed:
-            await dev._edit_menu(
-                context,
-                f"⚠️ Daqiqa uchun {ads.MIN_INTERVAL}–{ads.MAX_INTERVAL}, soniya uchun {ads.MIN_SEC}–{ads.MAX_SEC} "
-                "(masalan <code>3s</code>) kiriting.\n\n" + minutes_prompt_text(), minutes_keyboard())
-            context.user_data["dev_action"] = action
-            return DEV_WAIT_TEXT
-
-        async def edit_fn(text, markup):
-            await dev._edit_menu(context, text, markup)
-        await _preview(context, edit_fn, {"text": action["text"], **ads.interval_fields(*parsed)})
+    states = (DEV_MENU, DEV_WAIT_TEXT)
+    if not _is_admin(update) or action.get("type") != "bot_wiz":
+        if action.get("type") == "bot_wiz":
+            context.user_data.pop("dev_action", None)
         return DEV_MENU
 
-    context.user_data["dev_action"] = action  # bot_confirm holatida matn yozilsa — tugmalar kutiladi
-    return DEV_MENU
+    async def edit(text, markup):
+        await dev._edit_menu(context, text, markup)
+
+    step = action.get("step")
+    message = update.message
+    raw = ads._msg_text(message)
+    context.user_data["dev_action"] = action
+    if step not in TEXT_STEPS:  # akkaunt/tasdiqlash bosqichida matn emas, tugmalar kutiladi
+        return DEV_MENU
+
+    async def reject(note):
+        return await _show_step(step, action, context, edit, states, note)
+
+    if step == "text":
+        if not raw:
+            return await reject("⚠️ Iltimos, reklama matnini yuboring.")
+        if len(raw) > ads.MAX_TEXT_LEN:
+            return await reject(f"⚠️ Matn juda uzun ({len(raw)} belgi). Chegara — {ads.MAX_TEXT_LEN}.")
+        return await _after_value(action, "text", {"text": ads._msg_html(message) or raw}, context, edit, states)
+
+    if step == "interval":
+        seconds = sched.parse_interval(raw)
+        if seconds is None:
+            return await reject(f"⚠️ Interval noto'g'ri: «{_esc(raw[:30])}». {sched.MIN_INTERVAL_SEC}–"
+                                f"{sched.MAX_INTERVAL_SEC} soniya oralig'ida butun son kiriting (0 mumkin emas).")
+        return await _after_value(action, "interval", {"interval_sec": seconds}, context, edit, states)
+
+    window = sched.parse_window(raw)  # step == "window"
+    if window is None:
+        return await reject(f"⚠️ Vaqt noto'g'ri: «{_esc(raw[:30])}». Format: <code>12:30 - 14:30</code> "
+                            "(24 soatlik, boshlanish va tugash bir xil bo'lmasin).")
+    return await _after_value(action, "window", {"start": window[0], "end": window[1]}, context, edit, states)

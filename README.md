@@ -23,6 +23,19 @@ Telegramda `/developer` (faqat ADMIN_IDS).
 `python -m unittest discover tests`
 
 
+## 🤖 BOT reklamasi (`/developer` → 🤖 BOT reklamasi)
+
+Bir nechta mustaqil reklama (soni cheklanmagan). Har biri alohida ID bilan saqlanadi: akkaunt, matn, interval (soniya),
+kunlik vaqt oynasi (HH:MM–HH:MM, **Asia/Tashkent**), qo'lda to'xtatish holati, taymer holati, oxirgi yuborilgan vaqt, guruhlar.
+
+- **Yaratish:** akkaunt (dinamik ro'yxat) → matn → interval → faollashish vaqti → tasdiqlash. Tasdiqlangandan keyingina saqlanadi.
+- **Boshqarish:** ko'rish, tahrirlash (hammasi yoki alohida maydon), vaqtincha to'xtatish/davom ettirish, o'chirish.
+- **Taymer:** oyna boshida avtomatik faollashadi, oxirida nofaollashadi, har kuni takrorlanadi; yarim tundan o'tadigan oraliq (22:00–02:00) ham ishlaydi.
+- **Obuna ustuvorligi:** akkaunt OBUNA(n) ga tegishli bo'lib, shu obunaning oddiy 📢 reklamalaridan biri faol bo'lsa, shu akkauntning BOT reklamasi pauza bo'ladi; oddiy reklamalar to'xtagach avtomatik davom etadi (oraliq oxirgi yuborishdan hisoblanadi). Boshqa obunalarga ta'sir qilmaydi.
+- **Guruhlar:** akkauntning oddiy reklamalaridagi guruhlar (yaratilganda saqlanadi, "🔄 Guruhlarni yangilash" bilan yangilanadi).
+- **Saqlash:** `storage.bot_ads` (GitHub/Upstash/fayl). Bot qayta ishga tushganda faol reklamalar jadvali avtomatik tiklanadi. Eski yagona BOT kampaniyasi yuklashda yangi ko'rinishga ko'chiriladi.
+- Hisob-kitob mantig'i: `bot_ad_schedule.py`; testlar: `tests/test_bot_ads.py`, `tests/test_bot_ad_schedule.py`.
+
 ## Obunachilar uchun alohida reklama akkauntlari
 
 Bot egasi/adminlar `ADMIN_IDS` orqali belgilanadi. Ular `/developer` orqali barcha mavjud boshqaruv funksiyalaridan foydalanadi va reklama yuborishda asosiy `TELEGRAM_SESSION` ishlatiladi.

@@ -4,7 +4,7 @@
 Qisqartirilgan (lite) versiya — faqat 3 bo'lim qoldirilgan:
 
   📢 Reklama   — handlers/ads.py     (guruhlarga takroriy reklama)
-  🤖 BOT reklamasi — handlers/bot_ads.py (obunachilar guruhlariga, har biri o'z akkauntidan)
+  🤖 BOT reklamasi — handlers/bot_ads.py (bir nechta reklama: akkaunt, matn, interval, kunlik vaqt oynasi)
   👥 Guruh     — handlers/groups.py  (kontakt yig'ish / qo'shish / ko'chirish, ko'p akkaunt)
   ☁️ RENDER    — Render API paneli: servislar, deploy, loglar, ENV
 
@@ -768,8 +768,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # Har qanday navigatsiya oldingi "kutilayotgan matn kiritish" holatini tozalaydi;
     # reklama/guruh tasdiqlash tugmalari esa holatni saqlab qoladi.
-    if action not in ("adsmin", "adssec", "adsok", "adsskipphoto", "grpok",
-                      "botmin", "botsec", "botok"):
+    from handlers import bot_ads as bot_ads_ui
+    if action not in ("adsmin", "adssec", "adsok", "adsskipphoto", "grpok") \
+            and action not in bot_ads_ui.KEEP_STATE_ACTIONS:
         context.user_data.pop("dev_action", None)
 
     # ---------- Asosiy menyu ----------
@@ -830,7 +831,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await ads_ui.handle_dev_callback(action, parts, update, context, query, DEV_MENU, DEV_WAIT_TEXT)
 
     # ---------- 🤖 BOT reklamasi ----------
-    from handlers import bot_ads as bot_ads_ui
     if action in bot_ads_ui.ACTIONS:
         return await bot_ads_ui.handle_dev_callback(action, parts, update, context, query, DEV_MENU, DEV_WAIT_TEXT)
 

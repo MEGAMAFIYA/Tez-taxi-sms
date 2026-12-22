@@ -35,7 +35,8 @@ _DEFAULT_DATA = {
     "group_jobs": {},  # {"collect"|"add"|"transfer": {...}} — 👥 Guruh: to'xtab qolgan ishlar
     "group_settings": {},  # {"add_batch": int, "add_delay": int, "tg_primary": ..., "tg_disabled": [...]}
     "ads": {},         # {"<ad_id>": {...}} — 📢 guruh reklamalari
-    "bot_ad": {},      # 🤖 BOT reklamasi: bitta faol kampaniya (bo'sh bo'lsa — yo'q)
+    "bot_ad": {},      # (eski) yagona BOT kampaniyasi — yuklashda "bot_ads" ga ko'chiriladi va tozalanadi
+    "bot_ads": {},     # 🤖 BOT reklamalari: {"<id>": {...}} — cheksiz miqdor, har biri mustaqil
     "render_pending_deploys": [],  # deploy ID va servis — tugagach admin xabari uchun
 }
 
@@ -67,11 +68,49 @@ def _load() -> dict:
     data.pop("keepalive", None)
     for k, v in _DEFAULT_DATA.items():
         data.setdefault(k, dict(v) if isinstance(v, dict) else list(v))
+    if not isinstance(data.get("bot_ads"), dict):
+        data["bot_ads"] = {}
+    if _migrate_legacy_bot_ad(data):
+        data["_bot_ad_migrated"] = True  # vaqtinchalik bayroq: pastda olib tashlanadi va saqlanadi
     logger.info(f"{source} dan ma'lumotlar (reklama / guruh) yuklandi.")
     return data
 
 
+def _migrate_legacy_bot_ad(data: dict) -> bool:
+    """Eski yagona BOT kampaniyasini (bot_ad) yangi ko'p-reklamali ko'rinishga (bot_ads) ko'chiradi.
+
+    Ma'lumot yo'qolmasligi uchun kampaniya akkaunt bo'yicha bo'linadi: har bir akkaunt uchun bitta
+    reklama (shu akkauntning eski guruhlari bilan). Eski tizimda vaqt oynasi bo'lmagan (doim yoqiq),
+    shuning uchun 00:00–23:59 oralig'i beriladi. Qaytaradi: ko'chirish bo'ldimi."""
+    legacy = data.get("bot_ad")
+    if not isinstance(legacy, dict) or not legacy.get("id"):
+        return False
+    try:
+        interval = int(legacy.get("interval_sec") or 0) or int(legacy.get("interval_min") or 1) * 60
+        by_account: dict[int, list[dict]] = {}
+        for t in legacy.get("targets") or []:
+            by_account.setdefault(int(t["account_idx"]), []).append(
+                {"chat_id": int(t["chat_id"]), "chat_title": str(t.get("chat_title") or t["chat_id"])[:120]})
+        for idx, targets in sorted(by_account.items()):
+            new_id = uuid.uuid4().hex[:10]
+            data["bot_ads"][new_id] = {
+                "id": new_id, "account_idx": idx, "text": str(legacy.get("text") or ""),
+                "interval_sec": max(1, interval), "start": "00:00", "end": "23:59",
+                "paused": False, "window_active": False, "last_sent_ts": 0.0, "targets": targets,
+                "created_by": int(legacy.get("created_by") or 0),
+                "created_ts": float(legacy.get("created_ts") or time.time()),
+                "migrated_from": str(legacy["id"]),
+            }
+        data["bot_ad"] = {}
+        logger.info("🤖 Eski BOT kampaniyasi %d ta yangi reklamaga ko'chirildi.", len(by_account))
+        return True
+    except Exception as exc:  # buzilgan eski yozuv yangi tizimni to'xtatmasin; eskisi o'zgarishsiz qoladi
+        logger.error("🤖 Eski BOT kampaniyasini ko'chirib bo'lmadi: %s: %s", type(exc).__name__, exc)
+        return False
+
+
 _data = _load()
+_BOT_AD_MIGRATED = bool(_data.pop("_bot_ad_migrated", None))
 
 
 def _snapshot() -> str:
@@ -84,6 +123,10 @@ def _save() -> None:
     Bir necha o'zgarish bitta yozuvga birlashadi; chiqishda oxirgi holat yoziladi."""
     config.persist_write_deferred(_DATA_FILENAME, _UPSTASH_KEY, _snapshot,
                                   commit_message="📊 Bot ma'lumotlari yangilandi")
+
+
+if _BOT_AD_MIGRATED:  # eski BOT kampaniyasi ko'chirildi — yangi ko'rinish darhol saqlansin
+    _save()
 
 
 # ============================================================
@@ -191,42 +234,66 @@ def remove_ad(ad_id: str) -> bool:
 
 
 # ============================================================
-# 🤖 BOT reklamasi (/developer > 🤖 BOT reklamasi) — bitta faol kampaniya
+# 🤖 BOT reklamalari (/developer > 🤖 BOT reklamasi) — bir nechta, mustaqil
 # ============================================================
+# Har bir reklama alohida ID bilan saqlanadi:
+#   id, account_idx, text, interval_sec, start/end ("HH:MM", Asia/Tashkent), paused (qo'lda to'xtatish),
+#   window_active (taymer holati), last_sent_ts, targets [{chat_id, chat_title}], created_by, created_ts.
+# Reklamalar soniga sun'iy cheklov yo'q. last_sent_ts xotirada har yuborishda yangilanadi, lekin tashqi
+# saqlashga kamdan-kam yoziladi (persist=False) — har daqiqada commit/yozuv bo'lmasligi uchun.
 
-def get_bot_ad() -> dict | None:
-    with _lock:
-        rec = _data.get("bot_ad") or {}
-        return json.loads(json.dumps(rec)) if rec.get("id") else None
-
-
-def set_bot_ad(record: dict) -> dict:
-    rec = dict(record)
-    rec.setdefault("id", uuid.uuid4().hex[:10])
-    rec.setdefault("created_ts", time.time())
-    with _lock:
-        _data["bot_ad"] = rec
-        _save()
+def _copy(rec: dict) -> dict:
     return json.loads(json.dumps(rec))
 
 
-def update_bot_ad(**fields) -> dict | None:
+def add_bot_ad(record: dict) -> dict:
+    rec = _copy(record)
     with _lock:
-        rec = _data.get("bot_ad") or {}
-        if not rec.get("id"):
-            return None
-        rec.update(fields)
+        rec_id = str(rec.get("id") or uuid.uuid4().hex[:10])
+        while rec_id in _data["bot_ads"]:
+            rec_id = uuid.uuid4().hex[:10]
+        rec["id"] = rec_id
+        rec.setdefault("created_ts", time.time())
+        rec.setdefault("paused", False)
+        rec.setdefault("window_active", False)
+        rec.setdefault("last_sent_ts", 0.0)
+        rec.setdefault("targets", [])
+        _data["bot_ads"][rec_id] = rec
         _save()
-        return json.loads(json.dumps(rec))
+        return _copy(rec)
 
 
-def clear_bot_ad() -> bool:
+def get_bot_ads() -> list[dict]:
     with _lock:
-        had = bool((_data.get("bot_ad") or {}).get("id"))
-        _data["bot_ad"] = {}
-        if had:
+        return sorted((_copy(a) for a in _data["bot_ads"].values()), key=lambda a: a.get("created_ts", 0))
+
+
+def get_bot_ad(ad_id: str) -> dict | None:
+    with _lock:
+        rec = _data["bot_ads"].get(str(ad_id))
+        return _copy(rec) if rec else None
+
+
+def update_bot_ad(ad_id: str, persist: bool = True, **fields) -> dict | None:
+    """Maydonlarni yangilaydi. persist=False — faqat xotirada (keyingi saqlashda o'zi yoziladi)."""
+    with _lock:
+        rec = _data["bot_ads"].get(str(ad_id))
+        if not rec:
+            return None  # o'chirilgan reklamani qayta "tiriltirmaymiz"
+        rec.update(_copy(fields))
+        if persist:
             _save()
-        return had
+        return _copy(rec)
+
+
+def remove_bot_ad(ad_id: str) -> bool:
+    with _lock:
+        removed = _data["bot_ads"].pop(str(ad_id), None) is not None
+        if removed:
+            _save()
+    if removed:
+        logger.info(f"🤖 BOT reklamasi o'chirildi: id={ad_id}.")
+    return removed
 
 
 # ============================================================

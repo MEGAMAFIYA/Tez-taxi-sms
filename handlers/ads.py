@@ -817,10 +817,11 @@ async def on_inline_ad_query(update, context):
     plain_mode = query_value.endswith(":plain")
     ad_id = query_value[:-6] if plain_mode else query_value
     uid = getattr(inline.from_user, "id", None)
-    if ad_id.startswith(BOT_AD_PREFIX):  # 🤖 BOT reklamasi (handlers/bot_ads.py)
-        camp = storage.get_bot_ad()
-        known = uid is not None and (int(uid) in _session_users or _session_user_id == int(uid))
-        if not (camp and known and f"{BOT_AD_PREFIX}{camp.get('id')}" == ad_id):
+    if ad_id.startswith(BOT_AD_PREFIX):  # 🤖 BOT reklamasi (handlers/bot_ads.py): har biri o'z ID si bilan
+        camp = storage.get_bot_ad(ad_id[len(BOT_AD_PREFIX):])
+        # So'rovni faqat shu BOT reklamasiga biriktirilgan akkauntning o'zi bajara oladi.
+        allowed = bool(camp and uid is not None and _session_users.get(int(uid)) == int(camp.get("account_idx", 1)))
+        if not allowed:
             await inline.answer([], cache_time=0, is_personal=True)
             return
         result = InlineQueryResultArticle(
