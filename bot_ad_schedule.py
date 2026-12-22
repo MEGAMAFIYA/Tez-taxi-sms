@@ -113,17 +113,26 @@ def window_label(start: str, end: str) -> str:
 # Interval (soniya)
 # ------------------------------------------------------------
 
-_INTERVAL_RE = re.compile(r"^(\d{1,6})\s*(s|sek|sec|soniya|m|min|daq|daqiqa)?$", re.I)
+_UNIT_SEC = {
+    **dict.fromkeys(("soat", "h"), 3600),
+    **dict.fromkeys(("daqiqa", "daq", "minut", "min", "m"), 60),
+    **dict.fromkeys(("soniya", "sekund", "sek", "sec", "s"), 1),
+}
+_PART = r"(\d{1,6})\s*(" + "|".join(sorted(_UNIT_SEC, key=len, reverse=True)) + r")(?![a-z])"
+_PART_RE = re.compile(_PART, re.I)
+_PARTS_RE = re.compile(rf"(?:{_PART}\s*)+", re.I)
 
 
 def parse_interval(raw: str) -> int | None:
-    """'60' / '60s' / '60 sek' -> 60; '2m' / '2 daq' -> 120. 0, manfiy, juda katta yoki matn -> None."""
-    m = _INTERVAL_RE.match((raw or "").strip())
-    if not m:
+    """'60' / '60 sek' -> 60; '2m' -> 120; '2 soat' -> 7200; '1 daq 30 sek' -> 90.
+    0, manfiy, juda katta yoki tushunarsiz matn -> None."""
+    text = (raw or "").strip()
+    if re.fullmatch(r"\d{1,6}", text):
+        seconds = int(text)
+    elif _PARTS_RE.fullmatch(text):
+        seconds = sum(int(n) * _UNIT_SEC[u.lower()] for n, u in _PART_RE.findall(text))
+    else:
         return None
-    n = int(m.group(1))
-    unit = (m.group(2) or "s").lower()
-    seconds = n * 60 if unit in ("m", "min", "daq", "daqiqa") else n
     return seconds if MIN_INTERVAL_SEC <= seconds <= MAX_INTERVAL_SEC else None
 
 

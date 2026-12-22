@@ -48,7 +48,7 @@ class ParseInterval(unittest.TestCase):
         self.assertEqual(s.parse_interval("86400"), 86400)
 
     def test_invalid(self):
-        for raw in ("0", "00", "-5", "abc", "", "1.5", "86401", "0m", "5 soat", "9999999"):
+        for raw in ("0", "00", "-5", "abc", "", "1.5", "86401", "0m", "25 soat", "9999999"):
             self.assertIsNone(s.parse_interval(raw), raw)
 
 

@@ -52,7 +52,11 @@ PERSIST_EVERY_SEC = 300         # last_sent_ts tashqi saqlashga eng kami shuncha
 ERROR_RETRY_SEC = 5.0           # kutilmagan xatodan keyin tsikl qayta urinadi (butun tizim to'xtamaydi)
 PAGE_SIZE = 8
 NAME_LOOKUP_TIMEOUT_SEC = 8.0
-INTERVAL_PRESETS = (30, 60, 120, 300, 600, 1800)
+# Interval tugmalari: (soniyalar, bir qatordagi tugmalar soni)
+INTERVAL_PRESETS = (
+    (tuple(range(1, 11)) + (20, 30), 4),             # 1–10, 20, 30 soniya
+    (tuple(m * 60 for m in range(1, 11)), 5),        # 1–10 daqiqa
+)
 STEPS = ("account", "text", "interval", "window", "groups", "confirm")
 SUBSTEPS = {"groups_add": "groups", "groups_pick": "groups"}   # guruhlar bosqichining ichki ekranlari
 TEXT_STEPS = {"text", "interval", "window", "groups_add"}
@@ -717,10 +721,13 @@ async def _step_screen(pending: dict, note: str = "") -> tuple[str, InlineKeyboa
         return (head + "Reklama <b>matnini</b> yuboring.\nQalin, kursiv, havola kabi Telegram formatlari saqlanadi; "
                 "matn ostiga botga o'tish tugmasi qo'shiladi.", _kb(_keep_row(pending) + [nav]))
     if step == "interval":
-        presets = [_btn(f"{s} sek" if s < 120 else f"{s // 60} daq", f"dev:botint:{s}") for s in INTERVAL_PRESETS]
-        rows = [presets[i:i + 3] for i in range(0, len(presets), 3)]
-        return (head + "Reklama necha <b>soniyada</b> bir marta yuborilsin?\nMasalan: <code>60</code> "
-                "(yoki <code>2m</code> — 2 daqiqa). 0 va manfiy qiymatlar qabul qilinmaydi.",
+        rows = []
+        for values, per_row in INTERVAL_PRESETS:
+            buttons = [_btn(f"{s} sek" if s < 60 else f"{s // 60} daq", f"dev:botint:{s}") for s in values]
+            rows += [buttons[i:i + per_row] for i in range(0, len(buttons), per_row)]
+        return (head + "Reklama qancha vaqtda bir marta yuborilsin?\nTugmani bosing yoki istalgan vaqtni yozib "
+                "yuboring:\n<code>45</code> (soniya), <code>15 daqiqa</code>, <code>2 soat</code>, "
+                "<code>1 daqiqa 30 soniya</code>\nEng ko'pi — 24 soat.",
                 _kb(rows + _keep_row(pending) + [nav]))
     if step == "window":
         return (head + "Reklama <b>faol bo'ladigan vaqt</b> (har kuni, 24 soatlik format, Toshkent vaqti):\n"
@@ -1005,7 +1012,8 @@ async def handle_dev_text(action, update, context, DEV_MENU, DEV_WAIT_TEXT):
         seconds = sched.parse_interval(raw)
         if seconds is None:
             return await reject(f"⚠️ Interval noto'g'ri: «{_esc(raw[:30])}». {sched.MIN_INTERVAL_SEC}–"
-                                f"{sched.MAX_INTERVAL_SEC} soniya oralig'ida butun son kiriting (0 mumkin emas).")
+                                f"{sched.MAX_INTERVAL_SEC} soniya oralig'ida kiriting. Masalan: <code>45</code>, "
+                                "<code>15 daqiqa</code>, <code>2 soat</code>.")
         return await _after_value(action, "interval", {"interval_sec": seconds}, context, edit, states)
 
     if step == "groups_add":
